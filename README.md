@@ -20,6 +20,7 @@
 cjk-docx-polish/
 ├── SKILL.md                      # 主技能指令（5 步标准化排查、修复与验收流程）
 ├── README.md                     # 项目说明与安装使用指南
+├── LICENSE                       # MIT 开源协议
 ├── .gitignore                    # 忽略 Python 缓存与 Word 临时文件
 ├── scripts/
 │   ├── fix_docx_cjk.py           # 通用一键 OOXML 排版与 Schema 修复脚本
@@ -71,4 +72,4 @@ python scripts/fix_docx_cjk.py --input report.docx --output report_fixed.docx --
 
 ## License
 
-MIT
+本项目采用标准 [MIT License](./LICENSE) 开源协议。
