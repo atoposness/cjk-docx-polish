@@ -1,6 +1,21 @@
 # 中文技术类 Word（OOXML）排版避坑与底层原理手册
 
-本手册记录了实战中高频出现、且仅靠常规 Word 界面操作难以察觉的 7 类底层问题与精准解法。
+本手册沉淀了实验报告、课程设计与本科/研究生毕业论文实战中高频出现、仅靠常规 Word 界面操作难以定位的 **13 类底层 OOXML 与排版陷阱**及其零副作用原生解法。
+
+## 目录
+1. [行尾假空白与行内拉伸巨缝的真相](#1-行尾一大截空白但按退格直接删到前面汉字的真相)
+2. [ECMA-376 / ISO-29500 OOXML 子元素严格顺序](#2-ecma-376--iso-29500-ooxml-子元素严格顺序)
+3. [外黑框大表格模板的两大 Word 坑](#3-外黑框大表格学校报告模板常见的两大-word-坑)
+4. [`w:wordWrap="0"` 适用边界与美学收口检查](#4-wwordwrap0-适用边界与美学收口检查)
+5. [封面下划线右端齐平技巧](#5-封面下划线右端齐平技巧)
+6. [自绘流程图的防坑指南（Matplotlib 与白边裁切）](#6-自绘流程图的防坑指南matplotlib-与白边裁切)
+7. [双面打印与跨套件（Word / WPS）页数余量](#7-双面打印与跨套件word--wps页数余量)
+8. [中文文档网格（`docGrid`）引发的三大“莫名大间距”陷阱](#8-中文文档网格docgrid引发的三大莫名大间距陷阱)
+9. [正文页底异常留白的 5 大根因与系统消除法](#9-正文页底异常留白的-5-大根因与系统消除法)
+10. [旧模板 `compressPunctuation` 导致 URL 整条踢行与封面兼容](#10-旧模板-compresspunctuation-导致-url-整条踢行与封面兼容)
+11. [参考文献（`GB/T 7714`）中英混排对齐、悬挂制表符与长 URL 拉伸治理](#11-参考文献gbt-7714中英混排对齐悬挂制表符与长-url-拉伸治理)
+12. [学术三线表窄列拉伸与行内等宽代码视觉等高](#12-学术三线表窄列拉伸与行内等宽代码视觉等高)
+13. [单页目录（TOC）配置与 Word COM 刷新终态顺序](#13-单页目录toc配置与-word-com-刷新终态顺序)
 
 ---
 
@@ -12,9 +27,9 @@
   2. 当段落设为**左对齐（`LEFT`）**且行尾剩余宽度装不下整个标识符时，Word 把整个词推到下一行，行尾出现巨大空白；
   3. 当段落设为**两端对齐（`JUSTIFY`）**但未关 `w:wordWrap` 时，Word 把长词推到下一行后，会把当前行剩余文字和手工空格强行拉宽，形成触目惊心的“大河空洞（Justification Rivers）”。
 - **正确解法（原生零副作用）**：
-  - 段落设为 **两端对齐**（`<w:jc w:val="both"/>`）+ **`<w:wordWrap w:val="0"/>`**（允许西文在单词中间换行）+ **`<w:kinsoku w:val="1"/>`** + **`<w:overflowPunct w:val="1"/>`** + **`<w:autoSpaceDE w:val="1"/>`** + **`<w:autoSpaceDN w:val="1"/>`**；
-  - 清理中英文/中数字边界的手工普通空格，交由 Word 原生 `autoSpaceDE`/`autoSpaceDN` 提供固定均匀的微距；
-  - **绝对不要**插入零宽空格（`\u200b`）、软连字符（`\u00ad`）或不间断空格（`\u00a0`），否则会导致退格需要多按一次、复制代码带出不可见乱码。
+  - 写入原生 `<w:jc w:val="both"/>` + `<w:kinsoku w:val="1"/>` + `<w:overflowPunct w:val="1"/>` + `<w:autoSpaceDE w:val="1"/>` + `<w:autoSpaceDN w:val="1"/>`（密集长代码报告叠加 `<w:wordWrap w:val="0"/>`）；
+  - 清理中英文/中数字边界的手工普通空格，交由 Word 原生 `autoSpaceDE`/`autoSpaceDN` 提供固定均匀、不会被两端对齐拉宽的微距；
+  - **绝对不要**插入零宽空格（`\u200b`）、软连字符（`\u00ad`）或不间断空格（`\u00a0`），Word 导 PDF 常把 `\u200b` 渲染为明显伪空格，且会破坏退格/复制体验。
 
 ---
 
@@ -26,11 +41,11 @@
   `pStyle → keepNext → keepLines → pageBreakBefore → framePr → widowControl → numPr → suppressLineNumbers → pBdr → shd → tabs → suppressAutoHyphens → kinsoku → wordWrap → overflowPunct → topLinePunct → autoSpaceDE → autoSpaceDN → bidi → adjustRightInd → snapToGrid → spacing → ind → contextualSpacing → mirrorIndents → suppressOverlap → jc → textDirection → textAlignment → textboxTightWrap → outlineLvl → divId → cnfStyle → rPr → sectPr → pPrChange`
 - **`CT_Style` 关键顺序（老 `.doc` 模板高频报错点）**：
   `name → aliases → basedOn → next → link → autoRedefine → hidden → uiPriority → semiHidden → unhideWhenUsed → qFormat → ...`
-  - 老 `.doc` 转换成的 `.docx` 经常把 `<w:uiPriority>` 放在 `<w:qFormat>` 或 `<w:semiHidden>` 之后，导致 `validate.py` 独立校验报错；按上述顺序重排即可无损修复。
-- **`word/settings.xml` 常见遗留违规**：
-  - `<w:uiCompat97To2003/>` 是旧 Word UI 标记，违反 ISO-29500 `CT_Settings` 架构，安全移除即可（**保留**全部 `<w:compat>` 兼容布局设置以免改变版式）。
-- **ZIP 目录条目**：
-  - 某些工具打包 `.docx` 时会写入 `word/`、`word/media/` 等空目录条目，应过滤 `filename.endswith("/")` 保持纯净。
+  - 老 `.doc` 转换成的 `.docx` 经常把 `<w:uiPriority>` 放在 `<w:qFormat>` 或 `<w:semiHidden>` 之后，且 `<w:style>` 内的 `<w:pPr>` 也常乱序；按上述顺序同时重排 `style` 与 `pPr` 即可无损修复。
+- **`word/settings.xml` 与 `<w:shd>` 常见遗留违规**：
+  - `<w:uiCompat97To2003/>` 违反 ISO-29500 `CT_Settings`，安全移除（保留全部 `<w:compat>`）；
+  - 所有 `<w:shd>` 必须显式带有 `w:val="clear"`（缺失 `w:val` 会触发 `CT_Shd` XSD 报错）；
+  - 打包 `.docx` 时过滤全部 `filename.endswith("/")` 目录项，避免云端预览或严格校验器报错。
 
 ---
 
@@ -42,42 +57,111 @@
    - 在单元格里给段落加 `page_break_before=True` 或插入 `<w:br w:type="page"/>` 通常不生效。
    - **解法**：在 `Table 0` 中复制一行同宽、无内部横线的跨列合并新行 `w:tr`，将需要另起一页的标题放在新行首段并设置 `page_break_before=True`。
 2. **坑二：嵌套表格忽略 `<w:tblHeader/>` 重复表头**
-   - 把“角色表 / 方法表 / 迭代对照表”嵌套在 `Table 0` 单元格里时，一旦嵌套表跨页，Microsoft Word **不会**在下一页自动重复表头。
+   - 把内容子表嵌套在 `Table 0` 单元格里时，一旦嵌套表跨页，Microsoft Word **不会**在下一页自动重复表头。
    - **解法**：通过合理分页与紧凑行距/图宽，确保每张嵌套表**整表落在同一页内**，再用 `pdfplumber` 断言每张表的页码唯一。
 
 ---
 
-## 4. `w:wordWrap="0"` 开启后的美学收口检查
+## 4. `w:wordWrap="0"` 适用边界与美学收口检查
 
-启用 `w:wordWrap="0"` 消灭了行尾大空白，但也可能顺带产生少量难看的机械断词，务必用 `audit_docx_layout.py` 扫出来并微调 1–2 个汉字或列宽消除：
-- **尴尬词段**：例如 `GAME_P / ASS=True`；
-- **单字母孤儿**：如 `Fals / e`、`hit_mari / o()`、`（M / ario1.py`；
-- **数字或正负号断开**：如 `（+ / 30分）`、`10 / 0`；
-- **图表引用编号断开**：如 `如图 / 2-4所示`、`图2 / -3`；
-- **函数名与空括号分离**：如 `update_game / ()`。
+- **何时开启 `w:wordWrap="0"`**：文档内充斥大量超长无空格代码标识符（如 `self.LUCKY_IS_DISPLAY`、`MARIO_STATE=0`）的实验报告，直接加 `fix_docx_cjk.py` 默认模式。
+- **何时关闭 `w:wordWrap="0"`（`--no-wordwrap0`）**：正式本科/研究生毕业论文，文中含大量短英文缩写（`SSH`、`IP`、`VXLAN`、`BGP`）与图表号（`表5-1`）。此时全局开 `wordWrap="0"` 会机械撕裂短词与数字；应采用“清理中英边界手工空格 + `autoSpaceDE/DN` + `kinsoku` + `overflowPunct` + 语序微调”的无损方案，且**绝不在英文参考文献上开 `wordWrap="0"`**。
+- **开启 `wordWrap="0"` 后的收口检查**：用 `audit_docx_layout.py` 扫出并微调 1–2 字或列宽以消灭：
+  - 单字母孤儿（`Fals / e`、`（M / ario1.py`）；
+  - 数字/符号断开（`（+ / 30分）`、`10 / 0`）；
+  - 图表号断开（`如图 / 2-4`、`图2 / -3`）；
+  - 函数名与空括号分离（`update_game / ()`）。
 
 ---
 
 ## 5. 封面下划线右端齐平技巧
 
-- 宋体/楷体全角汉字宽度约等于 2 个半角空格，但不同字体下英文/数字与汉字的半角比存在细微误差；
 - 不要肉眼估测空格数量，直接用 `pdfplumber` 读取第 1 页所有水平线段 `x1` 坐标：
   ```python
   ulines = [l for l in page.lines if abs(l["top"] - l["bottom"]) < 2 and (l["x1"] - l["x0"]) > 100]
   print([round(l["x1"], 1) for l in ulines])
   ```
-- 将所有下划线 `x1` 调至相互偏差 ≤ 2 pt 以内即可视觉完美齐平。
+- 将所有下划线 `x1` 调至相互偏差 ≤ 2 pt（理想为 `0.0 pt`）即可视觉完美齐平；若封面本身是 2 列表格，按 `CT_TcBorders` 规范顺序仅保留第 2 列底边框（`bottom="single"`），其余边均设 `nil`。
 
 ---
 
-## 6. 自绘流程图的防坑指南（Matplotlib）
+## 6. 自绘流程图的防坑指南（Matplotlib 与白边裁切）
 
-- 中文字体优先选用 `Microsoft YaHei`（自带常规与粗体且字形全），避免 `SimHei` 缺失粗体及特殊符号警告；
-- 使用 `FancyBboxPatch(..., boxstyle="round,pad=P")` 时，视觉实际外框比 `(x, y, w, h)` 四周各向外膨胀 `P`！若两个框之间的净空小于 `2*P`，相邻箭头起点 `x1+w+P` 会超过终点 `x2-P`，导致箭头 **180° 反向翻转**。务必确保框间距 `gap >= 2*pad + 0.04` 并在生成后高分辨率目视检查每个箭头方向。
+- 中文字体优先选用 `Microsoft YaHei`（自带常规与粗体且字形全），避免 `SimHei` 缺失粗体警告；
+- `FancyBboxPatch(..., boxstyle="round,pad=P")` 的外框会向四周各膨胀 `P`，务必保证相邻框净空 `gap >= 2*pad + 0.04`，防止箭头 **180° 反向翻转**；
+- **必须裁除多余上下白边**：Matplotlib 固定 `ylim` 与默认 `pad_inches` 常在图片上下残留 100–350 px 纯白像素，插入 Word 后既拉大图与图注之间的空隙，又容易把紧随其后的小标题/表格顶到下一页形成大留白。使用 `scripts/trim_figure_margins.py --input diagrams/ --pad 24` 统一裁至 24 px 净边距（保留 300 DPI）。
 
 ---
 
 ## 7. 双面打印与跨套件（Word / WPS）页数余量
 
-- 模板中若有“第 1 页封面（含底部教务处制）+ 第 2 页空白页（双面打印背面）+ 第 3 页起正文”，切勿在「教务处制」前误加分页符；
-- 目标页数有明确上限（如 15–20 页）时，尽量留出至少 1 页缓冲（如 18–19 页），避免收件人换用 WPS Writer 或不同系统字体时多挤出 1 页。
+- 模板若有“第 1 页封面 + 第 2 页空白页（双面打印背面）+ 第 3 页起正文”，切勿在封面底部字样前误加分页符；
+- 对单页收敛页面（如单页中英文摘要、单页目录、单页参考文献）及有总页数上限的文档，底部保留 **15–45 pt（约 1–2 行）安全缓冲**，防止在 WPS Writer 或不同系统字库下因微弱行高差异溢出到下一页。
+
+---
+
+## 8. 中文文档网格（`docGrid`）引发的三大“莫名大间距”陷阱
+
+许多从旧 `.doc` 或高校模板继承来的 `.docx` 在 `<w:sectPr>` 中带有中文行网格（常见 `<w:docGrid w:type="lines" w:linePitch="312"/>`，每网格行 `15.6 pt`），会隐蔽地破坏多处间距：
+
+1. **陷阱一：表后/代码块后的普通空段被撑大为 `~20 pt`（整行大白条）**
+   - `python-docx` 为防止两张相邻表格合并，常在表后插入 `doc.add_paragraph()`；在 `docGrid` 下，哪怕设 `line_spacing=1.0`，它仍会吸附到 `15.6 pt + space_after ≈ 20 pt`！
+   - **解法**：编写紧凑隔离段（或运行 `fix_docx_cjk.py --fix-table-spacers`）：设置 `<w:snapToGrid w:val="0"/>` + `WD_LINE_SPACING.EXACTLY` `6 pt` + `space_before/after=0` + `w:sz=8`（4 pt）。
+   - **占位框特殊处理**：虚线截图占位框下方**不要**插空段，直接衔接居中图注（图注设 `space_before=4pt`），这样占位框内段落的 `keep_with_next=True` 才能真正把框和图注绑定在一起。
+2. **陷阱二：五号（`10.5 pt`）目录与参考文献在 `1.5` 倍行距下被撑成 `23.4 pt`**
+   - 吸附网格后 `10.5 pt × 1.5` 不是 `15.75 pt`，而是 `15.6 × 1.5 = 23.4 pt`（高达字号的 2.23 倍！），直接导致目录溢成 2 页或 15 条参考文献多出 3 条尾巴页。
+   - **解法**：对目录样式与参考文献条目关闭 `snapToGrid="0"`，改用精确行距（如参考文献 `EXACTLY 17.2 pt` + `space_after 6.8 pt`；目录 `wdStyleTOC1/2/3` 关闭 `DisableLineHeightGrid=$true` + 精确 `13.6–15.0 pt`）。
+3. **陷阱三：占位框内用 `\n...\n` 假空行导致垂直偏心且虚胖**
+   - 当占位文字折成 2 行时，前后加 `\n` 会让框膨胀至 4 行高度且视觉偏上。改为 `cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER` + 对称单元格上下边距（如 `top=180, bottom=180` dxa）。
+
+---
+
+## 9. 正文页底异常留白的 5 大根因与系统消除法
+
+排查页底比正常正文页多出 1.5–8 行空白（用 `audit_docx_layout.py --report-gaps --max-bottom-gap 36` 一键扫描定位）：
+
+1. **表格过度捆绑行**：若对多行表同时给 `r_idx == 0` 和 `r_idx == 1` 设 `keep_with_next=True`，会把“表题 + 表头 + 第 1 行 + 第 2 行”锁成 `~150 pt` 不可拆块，只要页底剩余 `< 150 pt` 就会踢走整表留下巨洞。**正确做法**：可拆表仅给表头行 `r_idx == 0` 设 `keep_with_next=True`（杜绝孤立表头即可）；同时通过适度微调表垂直内边距（`44–92 dxa`）与前置图宽，优先让全稿三线表自然整表落地单页、零跨页拆分。
+2. **长段落尾接代码块设 `keep_with_next`**：在 Word 中，表格前的段落若设 `keepNext`，Word 倾向把**整个长段落 + 表格首行**一起推到下一页，造成 `100+ pt` 页底留白。**正确做法**：仅对短引导句（`<= 45` 字，如 `核心配置片段如下：`）绑定 `keep_with_next`，超过 1 行的长段不绑定。
+3. **折行代码块装进单行 `cantSplit` 单元格**：例如 4 条超长命令各自折成 2 行（实际 8 视觉行、`~105 pt`），若因“行数 `<= 10`”放进单行不可拆表格，就会留下 `50–100 pt` 页底空洞。**正确做法**：按估算视觉行数（如 `>= 4` 行且视觉超过 `5` 行）拆成逐行无内横线表（`line_spacing=1.00`，每行 `cantSplit`，仅锁定首 1–2 行与末 2 行防残行）。
+4. **大图紧跟短引语导致图前 `100–185 pt` 留白**：先总述并紧接大架构图/时序图时，若页底空间装不下整张图，Word 会把整张图踢到下一页并留下大片空白。**正确做法**：将紧跟在图后的机制说明/各平面职责段落调至图前（先完成文字阐述，句尾引出“如图 X-Y 所示”，再紧接图示），并裁除图片白边 + 微调图宽。
+5. **末页 1–5 行孤立尾巴与章节起页策略**：正文第 `1`–`N` 章之间自然连续衔接，关闭正文 `widowControl`；`参考文献`、`致谢` 独立另起新页留白（符合高校毕业论文常规视觉习惯）。
+
+---
+
+## 10. 旧模板 `compressPunctuation` 导致 URL 整条踢行与封面兼容
+
+- 许多旧 `.doc` 封面模板在 `word/settings.xml` 中自带 `<w:characterSpacingControl w:val="compressPunctuation"/>`。在此模式下，Word 会拒绝在 URL 的连字符 `-` 处折行，把整条 `https://www.rfc-editor.org/rfc/rfc8365` 踢到下一行，在上一行行尾留下明显假空白。
+- **解法**：将 `characterSpacingControl` 改为 `doNotCompress`（`fix_docx_cjk.py --fix-url-wrap`）。
+- **必须联动检查的两件事**：
+  1. 切换 `doNotCompress` 后全角冒号不再被压缩，若封面表格第 1 列偏窄（如 `1610 dxa`），`指导教师：` 可能被挤成 2 行撑破单页封面，需同步适度加宽第 1 列（如 `1820 dxa`）并用 `pdfplumber` 复核封面单页；
+  2. 必须在 Word COM 刷新目录**之前**先写入 `doNotCompress`，确保目录页码与最终渲染 100% 一致。
+
+---
+
+## 11. 参考文献（`GB/T 7714`）中英混排对齐、悬挂制表符与长 URL 拉伸治理
+
+1. **严禁中英文对齐策略分裂**：不要“中文两端对齐、英文左对齐”，否则英文条目的非末行右端参差不齐，与中文条目放在一起一眼可见留空。全部 `[1]`–`[N]` 统一使用 `WD_ALIGN_PARAGRAPH.JUSTIFY`。
+2. **必须用悬挂制表符而非普通空格分隔 `[N]`**：普通空格会让 `[1]`–`[9]`、`[10]`–`[N]` 与回行左侧不在同一条垂线上。统一写为 `[N]\t正文`，并设置 `left_indent = Pt(21)`、`first_line_indent = Pt(-21)` 与 `<w:tabs><w:tab w:val="left" w:pos="420"/></w:tabs>`（可用 `fix_docx_cjk.py --fix-refs` 一键修复）。
+3. **消灭两端对齐下长 URL 片段引发的英文大河（`13–17 pt` 词距）**：
+   - Word 即使在 `doNotCompress` 下也只会在 `-` 处折断 URL，不会在 `/` 处折断；因此类似 `editor.org/rfc/rfc6241.`（约 `93 pt`）的整段掉行时，会把上一行仅有的 6–7 个英文空格拉成 `12–17 pt` 大缝；
+   - **高雅学术解法**：对 IETF RFC、ISO/IEEE 等拥有官方永久 DOI 的技术标准，优先按 `GB/T 7714—2025` 著录为标准文献 `[S]` 并附永久 `DOI: 10.17487/RFCxxxx.`（符合 RFC 7669 官方规范），仅对无 DOI 的纯在线文档（`[EB/OL]`）保留完整 URL；同时保持 `snapToGrid="0"` + `EXACTLY 17.2 pt` 行距 + `space_after 6.8 pt`（`dy = 24.0 pt > 22.0 pt` 便于坐标审计区分段落边界）。
+4. **验收标准**：运行 `audit_docx_layout.py` 核查参考文献专项指标——`tx0_spread <= 2.0 pt`（理想 `0.0 pt`）、`ref_rgaps = 0`、`ref_widegaps(>6.8pt) = 0`。
+
+---
+
+## 12. 学术三线表窄列拉伸与行内等宽代码视觉等高
+
+- **窄单元格说明列统一左对齐**：三线表说明列若混排较长英文术语（如 `Designated Forwarder`、`Ingress Replication`），两端对齐常把汉字强行拉成稀疏字距（如 `执 行 指 定 转 发 者`）；将三线表数据说明列统一设为左对齐即可根除。
+- **行内等宽代码视觉等高**：`Consolas` 在同字号下 x-height 与字符宽均大于宋体/Times New Roman；正文小四（`12 pt`）中行内代码宜设为 `10.5 pt`（超过 35 字符的超长路径/标识符设为 `9.5 pt`），既视觉等高又显著减少行尾折行压力。
+
+---
+
+## 13. 单页目录（TOC）配置与 Word COM 刷新终态顺序
+
+- 通过 Word COM 配置内置目录样式时，应使用**语言无关的 `WdBuiltinStyle` 枚举整数**（`wdStyleTOC1=-20`、`wdStyleTOC2=-21`、`wdStyleTOC3=-22`），避免中英文版 Word 样式名差异（`"目录 1"` vs `"TOC 1"`）；关闭 `DisableLineHeightGrid = $true` 并设精确行距（如 `15.0 / 13.6 / 13.6 pt`）即可将 40+ 条三级目录稳定收敛至单页。
+- **关键后处理顺序**：Word COM 执行 `$doc.Save()` 后会重新写入旧版 `<w:uiCompat97To2003/>`、`styles.xml` 节点乱序与 ZIP 目录项。因此自动化构建必须严格执行五段式流水线：
+  1. `python-docx` 生成原始 `.docx`；
+  2. **首次 OOXML 后处理**（重排节点、写入 `doNotCompress`）；
+  3. **Word COM 刷新目录与域并保存**（基于最终 `doNotCompress` 版面计算 100% 准确页码）；
+  4. **二次 OOXML 终态后处理**（清除 Word COM 回写的 `uiCompat97To2003`、乱序节点与 ZIP 目录项，含 Windows Defender 瞬时文件锁重试）；
+  5. **Word COM 以只读模式（`ReadOnly=$true`）打开导出验证 PDF**，确保落盘 `.docx` 保持 100% 纯净并随时通过 `validate.py` 严格 XSD 校验。
