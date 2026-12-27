@@ -1,6 +1,8 @@
 # cjk-docx-polish
 
-一个专注于**中文 / 中英混排技术类 Word（`.docx`）文档**（实验报告、课程设计、毕业论文、`python-docx` 生成文档）的排版诊断、OOXML 原生修复与 PDF 坐标级验收 Agent Skill。
+一个**主要适用于 Google Antigravity** 的 Agent Skill，专注于**中文 / 中英混排技术类 Word（`.docx`）文档**（实验报告、课程设计、毕业论文、`python-docx` 生成文档）的排版诊断、OOXML 原生修复与 PDF 坐标级验收。
+
+> **适用环境说明**：本 Skill 主要针对 **Antigravity** 全局技能机制（`~/.gemini/config/skills/` 自动发现与 `/cjk-docx-polish` 斜杠调用，并联动 Antigravity `docx` 技能的 XSD 校验器）编写；同时也兼容其他支持标准 `SKILL.md` 规范的 Agent 工具，`scripts/` 中的脚本亦可脱离 Agent 独立在命令行使用。
 
 ## 解决哪些高频痛点？
 
@@ -28,7 +30,7 @@ cjk-docx-polish/
 
 ## 快速安装
 
-### 安装为全局 Agent Skill
+### 安装为 Antigravity 全局 Skill（推荐）
 
 **Windows (PowerShell)：**
 ```powershell
