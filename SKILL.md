@@ -1,57 +1,61 @@
 ---
 name: cjk-docx-polish
 description: >-
-  Diagnose, fix, and audit Chinese/English mixed-text Word (.docx) layout and typography issues
+  Diagnose, fix, and audit Chinese/English mixed-text Word (.docx) layout, math, and typography issues
   including phantom right-edge blank gaps (where Backspace jumps straight to the preceding character),
-  giant stretched spaces around long English/code identifiers under justification, abnormal page-bottom
+  giant stretched spaces around long English/code/URN identifiers under justification, abnormal page-bottom
   whitespace before figures/tables/code blocks, docGrid-bloated ~20pt table spacers, nested or three-line
   tables splitting across pages, ragged or misaligned GB/T 7714 References (参考文献) with URL wrapping rivers,
-  single-page TOC overflow, awkward single-letter/number/caption wraps, misaligned cover underlines,
-  excess Matplotlib diagram padding, and OOXML XSD validation failures inherited from legacy .doc templates.
-  Use whenever polishing Chinese graduation theses, course lab reports, technical specs, or python-docx
-  generated .docx files—even if the user only mentions "weird spaces around English words", "big bottom gaps
-  before tables/images", "ugly/uneven references alignment", "too many pages", or "table split across pages".
+  OMML equations rendering as [?] missing-glyph boxes or empty ToUnicode CMap under WPS/Cambria Math,
+  italicized numbers or SI units (GB/T 3102.11), single-page TOC overflow, awkward single-letter/number/caption
+  wraps, misaligned cover underlines, excess Matplotlib diagram padding, WPS metadata/tracking leaks, and
+  OOXML XSD validation failures inherited from legacy .doc templates. Use whenever polishing Chinese graduation
+  theses, course lab reports, technical specs, or python-docx generated .docx files—even if the user only
+  mentions "weird spaces around English words", "big bottom gaps before tables/images", "equation turned into
+  question marks in WPS", "ugly/uneven references alignment", "too many pages", or "table split across pages".
 ---
 
-# CJK-DOCX Polish（中文技术文档与学位论文 Word 排版精修与验收）
+# CJK-DOCX Polish（中文技术文档与学位论文 Word 排版精修与验收 v3）
 
-一套面向中文/中英混排技术 Word 文档（毕业论文、实验报告、课程设计、`python-docx` 生成文档）的端到端排版诊断、OOXML 原生根因修复与 PDF 坐标级验收流程。
+一套面向中文/中英混排技术 Word 文档（毕业论文、实验报告、课程设计、`python-docx` 生成文档）的端到端排版诊断、OOXML 原生根因修复与 PDF 坐标/字形级验收流程。
 
-> **核心原则**：所有版式问题均用 Word 原生 OOXML 属性解决，**严禁插入零宽空格（ZWSP `\u200b`）、软连字符（SHY `\u00ad`）或不间断空格（NBSP `\u00a0`）**，确保用户在 Word/WPS 中编辑、选中、退格删字时 1:1 自然流畅。
+> **核心原则**：所有版式与公式兼容问题均用 Word 原生 OOXML 属性解决，**严禁插入零宽空格（ZWSP `\u200b`）、软连字符（SHY `\u00ad`）或不间断空格（NBSP `\u00a0`）**，确保用户在 Word/WPS 中编辑、选中、复制、退格删字时 1:1 自然流畅。
 
 ---
 
 ## 适用场景速查
 
-- **假空格与拉伸大河**：行尾一大截空白但退格直删前字，或两端对齐下被长英文/代码变量拉出夸张空隙；
+- **假空格与拉伸大河**：行尾一大截空白但退格直删前字，或两端对齐下被长英文/代码变量/长 `urn:` 命名空间拉出夸张空隙；
+- **OMML 公式变 `[?]` 缺字方框 / PDF 无法复制变量**：Word/WPS 下 `Cambria Math` 数学斜体把变量映射至 SMP 扩展区码位并产生空 `ToUnicode` CMap；以及 WPS COM 保存后在 `<m:nor/>` 下回写冲突 `<m:sty>` 导致 XSD 校验失败；
 - **页底异常留白**：正文某页下方比前几页空出一大块，尤其出现在图片、三线表、代码块或小标题之前；
 - **表后/占位框间距莫名拉大**：旧模板 `docGrid` 把表后空段撑大成 `~20 pt` 整行空白，或配图自带多余上下白边；
-- **表格跨页拆分或窄列拉伸**：嵌套表跨页丢表头、三线表尾部孤行跨页、窄说明列混排英文被两端对齐拉散；
+- **表格跨页拆分、窄列拉伸与孤行**：嵌套表跨页丢表头、三线表尾部孤行跨页、窄说明列混排英文被两端对齐拉散、表格纯数值误用等宽字体；
 - **参考文献排版参差**：中英文对齐不统一、行尾留空、`[1]`–`[9]` 与 `[10]`–`[N]` 及回行左端错位、长 URL 折行拉宽词距；
-- **目录与旧模板合规**：目录溢页、封面下划线不齐、Word COM 刷新后回写 `uiCompat97To2003` 或导致 XSD 校验失败。
+- **科技排版与元数据合规**：数字与 SI 单位误斜体（违背 `GB/T 3102.11`）、摘要英文作者行误用仿宋、目录溢页、封面下划线不齐、`docProps` 残留 WPS 指纹或异常年份时间戳。
 
 ---
 
 ## 标准五步工作流
 
-### 第 1 步：体检基线（XML + PDF 坐标全维度审计）
+### 第 1 步：体检基线（XML + 字形 CMap + 动态行距坐标全维度审计）
 
-先不要凭肉眼猜测，直接运行体检脚本获取精确到 `0.1 pt` 的诊断报告：
+先不要凭肉眼猜测，直接运行体检脚本获取精确到 `0.1 pt` 与单字 CMap 的诊断报告：
 
 ```powershell
-# 自动通过 Word COM 只读导出临时 PDF 并做全量体检（含逐页页底留白与参考文献专项核查）
-python "$HOME\.gemini\config\skills\cjk-docx-polish\scripts\audit_docx_layout.py" --docx "<target.docx>" --export-pdf --body-start-page 6 --report-gaps --max-bottom-gap 36
+# 自动通过 Word COM 只读导出临时 PDF 并做全量体检（含动态 docGrid 行距、OMML/字形 CMap、页底留白、参考文献与元数据）
+python "$HOME\.gemini\config\skills\cjk-docx-polish\scripts\audit_docx_layout.py" --docx "<target.docx>" --export-pdf --body-start-page 6 --report-gaps --max-bottom-gap 36 --strict-omml --check-metadata
 
-# 若已有导出的 PDF，直接指定 --pdf 更快
-python "$HOME\.gemini\config\skills\cjk-docx-polish\scripts\audit_docx_layout.py" --docx "<target.docx>" --pdf "<target.pdf>" --body-start-page 6 --report-gaps --max-bottom-gap 36
+# 若已有导出的 PDF，直接指定 --pdf 更快（可选 --forbid-year 排查异常年份泄露）
+python "$HOME\.gemini\config\skills\cjk-docx-polish\scripts\audit_docx_layout.py" --docx "<target.docx>" --pdf "<target.pdf>" --body-start-page 6 --report-gaps --max-bottom-gap 36 --strict-omml --check-metadata
 ```
 
-脚本自动输出 5 类坐标与 XML 体检指标：
-1. **DOCX XML 与规范**：ZIP 目录项、红字/占位符、隐藏零宽字符、`docGrid` 行网格、`compressPunctuation` 预警、表后被网格撑大的空段数、图/表编号连续性，并自动联动 `docx` 技能的 `validate.py` 执行严格 OOXML XSD 校验；
-2. **封面与全局对齐**：总页数、封面下划线右端 `x1` 偏差（`spread`）、嵌套表跨页状态；
-3. **混排断词与假空白**：正文/表格行尾假空白（`rgap > 12pt`）、行内巨缝（`> 6.5pt`）、数字/符号/图表编号撕裂、单字母孤儿断行；
-4. **逐页页底留白**：扫描每页内容底缘 `max_y` 至底边距的净留白 `gap`，并标出下一页起始的诱因元素（`[IMG]` / `[TBL]` / 标题 / 代码块）；
-5. **参考文献专项审计**：自动定位“参考文献”页，检查悬挂左对齐 `tx0_spread`、非末行右端 `ref_rgaps` 与挂起行内词距 `ref_widegaps`。
+脚本自动输出 6 类坐标、字形与 XML 体检指标：
+1. **DOCX XML、OMML 与规范**：ZIP 目录项、红字/占位符、隐藏零宽字符、`docGrid` 行网格与自动推算行距上限、`compressPunctuation` 预警、表后被网格撑大的空段数、OMML WPS 缺字风险（无 `<m:nor/>` 的数学斜体）与 `<m:nor/>`/`<m:sty>` 冲突；并联动 `docx` 技能 `validate.py`（无 `validate.py` 时自动启用内置 `CT_PPr`/`CT_Style`/`CT_Shd` 校验）；
+2. **全页字形 CMap 与科技单位**：扫描全稿所有 PDF 字符，捕获任何空字符 `''`、替换符 `U+FFFD`、SMP 扩展区数学码位（`> U+FFFF`）、`CambriaMath` 子集残留以及违背 `GB/T 3102.11` 的斜体数字+SI 单位（如斜体 `15 s`、`30 s`）；
+3. **封面与全局对齐**：总页数、封面下划线右端 `x1` 偏差（`spread`）、嵌套表跨页状态；
+4. **零盲区混排断词与假空白**：根据 `<w:docGrid w:linePitch>` 动态计算连续行距上限（避免旧版硬编码 `dy < 22 pt` 漏检 73% `1.5×` 正文行），扫描行尾假空白、行内拉伸巨缝、数字/符号/图表编号撕裂、单字母孤儿断行；
+5. **逐页页底留白与参考文献专项**：扫描每页净留白 `gap` 并标出诱因（`[IMG]`/`[TBL]`/标题）；自动定位“参考文献”页核查悬挂对齐 `tx0_spread`、`ref_rgaps` 与 `ref_widegaps`；
+6. **文档元数据与隐私指纹**：核查 `docProps/core.xml`、`app.xml`、`custom.xml`（WPS `KSOProductBuildVer`/`ICV`）、ZIP 条目年份及 PDF 元数据/XMP。
 
 ---
 
@@ -61,69 +65,66 @@ python "$HOME\.gemini\config\skills\cjk-docx-polish\scripts\audit_docx_layout.py
 
 ```powershell
 # 场景 A：密集长代码变量的实验报告（启用 wordWrap=0）
-python "$HOME\.gemini\config\skills\cjk-docx-polish\scripts\fix_docx_cjk.py" --input "<in.docx>" --output "<out.docx>" --fix-url-wrap --fix-table-spacers
+python "$HOME\.gemini\config\skills\cjk-docx-polish\scripts\fix_docx_cjk.py" --input "<in.docx>" --output "<out.docx>" --fix-url-wrap --fix-table-spacers --fix-omml
 
-# 场景 B：正式学位论文（不全局强拆短缩写，同步统一参考文献悬挂制表符与两端对齐）
-python "$HOME\.gemini\config\skills\cjk-docx-polish\scripts\fix_docx_cjk.py" --input "<in.docx>" --output "<out.docx>" --no-wordwrap0 --fix-url-wrap --fix-refs --fix-table-spacers
+# 场景 B：正式学位论文（保护短缩写词、修复 OMML WPS 缺字、统一参考文献悬挂对齐与净化元数据）
+python "$HOME\.gemini\config\skills\cjk-docx-polish\scripts\fix_docx_cjk.py" --input "<in.docx>" --output "<out.docx>" --no-wordwrap0 --fix-url-wrap --fix-refs --fix-table-spacers --fix-omml --sanitize-metadata --author "<作者>"
 ```
 
 核心原生修复项：
-1. **原生中文混排属性**：按 ECMA-376 `CT_PPr` 严格顺序写入 `jc="both"`、`kinsoku="1"`、`overflowPunct="1"`、`autoSpaceDE="1"`、`autoSpaceDN="1"`，并清理中英/中数字边界冗余手工空格；正式论文用 `--no-wordwrap0` 保护 `SSH/IP/表5-1` 等短词；
-2. **修复 `compressPunctuation` 踢行**：`--fix-url-wrap` 将 `word/settings.xml` 的 `characterSpacingControl` 设为 `doNotCompress`，根治连字符 URL 整条掉行（同步检查封面第 1 列宽度防全角冒号折行）；
-3. **修复 `docGrid` 撑大的表后空段**：`--fix-table-spacers` 将表后空段设为 `snapToGrid="0"` + `EXACTLY 6 pt`，把 `~20 pt` 假白条压缩为利落的 `6 pt` 间距（虚线占位框与图注间不插空段，改用 `vAlign=center` + 对称内边距直接衔接图注）；
-4. **参考文献统一规范**：`--fix-refs` 统一采用 `[N]\t正文` 悬挂制表符（`21 pt` / `420 dxa`）+ 中英文一致两端对齐 + `snapToGrid="0"` + 精确行距/段后距（如 `17.2 pt` / `6.8 pt`）；
-5. **Schema 净化与纯净打包**：按 ECMA-376 重排 `document.xml` 与 `styles.xml`（含 `style` 内 `pPr`），补齐 `<w:shd w:val="clear"/>`，移除 `<w:uiCompat97To2003/>`，清除 ZIP 空目录项并内置 Windows 瞬时文件锁重试。
+1. **原生中文混排属性 + 长 URN 列表防拉伸**：按 ECMA-376 `CT_PPr` 严格顺序写入 `jc="both"`、`kinsoku="1"`、`overflowPunct="1"`、`autoSpaceDE="1"`、`autoSpaceDN="1"`，自动跳过以长 `urn:`/URL 开头易拉出 12 pt 大河的列表项并保持左对齐；正式论文用 `--no-wordwrap0` 保护 `SSH`/`IP`/`表5-1` 等短词；
+2. **OMML 跨套件安全转换（`--fix-omml`）**：将 `Cambria Math` 数学斜体转为原生正常文本模式 `<m:rPr><m:nor/></m:rPr>` + `Times New Roman`（仅对变量设 `<w:i/><w:iCs/>`），保留堆叠分式 `<m:f>` 与下标 `<m:sSub>` 同时根治 WPS `[?]` 方框与空 CMap；默认 XML 净化自动剥离 WPS COM 在 `<m:nor/>` 下回写的互斥 `<m:sty>`/`<m:scr>`/`<m:lit>`；
+3. **修复 `compressPunctuation` 踢行与 `docGrid` 表后空段**：`--fix-url-wrap` 设为 `doNotCompress`；`--fix-table-spacers` 压缩表后空段为 `snapToGrid="0"` + `EXACTLY 6 pt`；
+4. **参考文献统一规范（`--fix-refs`）**：统一 `[N]\t正文` 悬挂制表符（`21 pt` / `420 dxa`）+ 中英文两端对齐 + `snapToGrid="0"` + 精确行距/段后距；
+5. **元数据净化与内存一次落盘（`--sanitize-metadata`）**：重写干净的 `core.xml`/`app.xml`，联动清理 `custom.xml` 及其 `[Content_Types].xml`/`_rels/.rels` 引用，支持统一 ZIP 条目时间，通过内存 `BytesIO` 一次写盘规避 Windows 瞬时文件锁。
 
 ---
 
-### 第 3 步：消除结构级留白、表拆与图文/参考文献硬伤
+### 第 3 步：消除结构级留白、公式/字体细节与图文/参考文献硬伤
 
-结合第 1 步坐标报告，按类别解决脚本无法自动替你做语义决策的结构问题（每类细则见 [references/ooxml_pitfalls.md](./references/ooxml_pitfalls.md)）：
+结合第 1 步坐标与字形报告，按类别解决脚本无法自动做语义决策的结构问题（18 类细则见 [references/ooxml_pitfalls.md](./references/ooxml_pitfalls.md)）：
 
-1. **配图白边裁切与大图衔接**：
-   - 先对自绘 PNG 配图批量裁除多余上下白边：
-     ```powershell
-     python "$HOME\.gemini\config\skills\cjk-docx-polish\scripts\trim_figure_margins.py" --input "<diagrams_dir>" --pad 24
-     ```
-   - 若大型架构图/时序图插在短引语后造成 `100–185 pt` 页底空洞，将紧随其后的机制阐述段调至图前（“先文字阐述、句尾引出如图 X-Y 所示、再接图示”），并微调图宽使全页自然饱满。
-2. **表格不拆与防过度捆绑**：
-   - **可拆多行表**：仅对表头行 `r_idx == 0` 设 `keep_with_next=True`（绝不对 `r_idx == 1` 捆绑，避免 `150 pt` 不可拆块留下页底大洞）；适度调整垂直单元格边距（`44–92 dxa`）尽量让整张学术三线表完整落在单页内；
-   - **窄列说明列左对齐**：混排英文术语的三线表说明列统一左对齐，根除窄列拉伸字距；
-   - **外框大表嵌套子表**：Word 会忽略嵌套表 `<w:tblHeader/>`，必须通过外框表跨列合并新行分页或图宽微调保证整张嵌套表落在单页内。
-3. **代码块与引导句防留白**：
-   - 仅对短引导句（`<= 45` 字）设代码块前 `keep_with_next=True`，长段不设；
-   - 视觉行数超过 5 行的代码块（含 4 行超长折行命令）拆为逐行 `cantSplit` 无内横线表（单倍行距 `1.00`，仅锁定首尾 1–2 行），防止整块被踢走。
-4. **参考文献长 URL 拉伸治理与独立起页**：
-   - `参考文献`、`致谢` 宜独立另起新页留白（正文各章自然连续衔接）；
-   - 若英文两端对齐下某些 RFC/标准条目因长无连字符 URL 片段（如 `editor.org/rfc/rfc6241.`）无法在 `/` 处折行而产生 `> 6.8 pt` 词距大河，优先按 `GB/T 7714—2025` 将具备官方永久 DOI 的标准著录为 `[S]` + `DOI: 10.17487/RFCxxxx.`，在线网页 `[EB/OL]` 保留完整无折断 URL。
-5. **单页目录与 Word COM 刷新终态顺序**：
-   - 用语言无关内置常量（`wdStyleTOC1=-20, -21, -22`）关闭 `DisableLineHeightGrid` + 精确行距收敛单页目录；
-   - 严格遵循：**首次 OOXML 写入 `doNotCompress` → Word COM 刷新目录保存 → 二次 OOXML 终态净化 → Word COM 只读导出 PDF**。
+1. **配图白边裁切、印刷字号与大图衔接**：
+   - 先对自绘 PNG 配图批量裁除多余上下白边：`python "$HOME\.gemini\config\skills\cjk-docx-polish\scripts\trim_figure_margins.py" --input "<diagrams_dir>" --pad 24`；
+   - Matplotlib 配图须按 Word 嵌入宽度倒推原始字号，保证最终印刷字号 ≥ `6.0 pt`，箭头不穿框、生命线不越界；
+   - 大型架构图/时序图与紧邻说明段保持“先阐述机制、句尾引出如图 X-Y 所示、再接图示”，消除图前 `100–185 pt` 留白。
+2. **公式、数值与中英字体一致性**：
+   - 行内数学片段中所有数字、SI 单位（`s`/`ms`/`Mbps`）、期望算子 `E`、大写希腊字母 `Δ` 必须为正体，变量（`T`/`t`/`τ`/`U`/`n`）为斜体；
+   - 表格与正文中的纯物理测量数值不要套用等宽代码字体（Consolas），统一使用 `Times New Roman`；
+   - 英文摘要与英文作者行必须使用 `Times New Roman`（避免误套中文仿宋）。
+3. **表格不拆、防单字孤行与代码块防残段**：
+   - 可拆多行表仅对表头行 `r_idx == 0` 设 `keep_with_next=True`，窄说明列左对齐，按内容比重调优列宽消灭单字孤行；
+   - 仅对短引导句（`<= 45` 字）设代码块前 `keep_with_next=True`；`<= 6` 行短代码块保持 `cantSplit` 不拆页，长代码块逐行拆表并在 `except:`/`else:` 等子句头与后继行间锁定防 2 行残段。
+4. **参考文献长 URL 治理与单页目录五段流水线**：
+   - 具备官方永久 DOI 的 IETF RFC / 国际标准按 `GB/T 7714—2025` 著录为 `[S]` + `DOI:`；在线文档 `[EB/OL]` 保留完整 URL；
+   - 严格遵循五段式终态顺序：**首次 OOXML 写入 `doNotCompress` → Word/WPS COM 刷新目录保存 → 二次 OOXML 终态净化（含 `<m:nor/>` 去 `<m:sty>` 与元数据清洗）→ Word/WPS COM 只读导出 PDF → 可选 `pypdf` 净化 PDF 元数据与去 XMP**。
 
 ---
 
 ### 第 4 步：事实一致性与交叉引用核验
 
-定稿前对照项目源码/实测数据逐项复核：
-- 参数常量、方法名、脚本路径与系统当前真实实现是否一致，绝不夸大未实现功能；
-- 所有图表编号（`图1-1`、`表2-1`…）和正文引用是否 100% 对应无跳号；
-- 参考文献 `[1]`–`[N]` 与正文上标引用按首次出现顺序严格一致，无遗漏模板红字或提示语。
+定稿前对照源码、实验数据与文献原件逐项复核：
+- 参数常量、脚本路径、接口名与实测数据（均值/标准差/换算口径）100% 与源码及原始数据对齐，不夸大未实现功能；
+- 专业名词大小写（如 `Clos` 姓氏非全大写 `CLOS`、`HTTP/2`、`VXLAN`、`gRPC`、`IP-VRF`）与缩略语表严格一致；
+- 图表编号（`图1-1`、`表2-1`…）和参考文献 `[1]`–`[N]` 与正文上标引用按首次出现顺序 1:1 对应，无模板红字或错位时间线。
 
 ---
 
-### 第 5 步：终稿双重验收（坐标零告警 + 逐页看图）
+### 第 5 步：终稿双重验收（坐标+字形零告警 + 逐页高清看图）
 
-1. 重跑 `audit_docx_layout.py --docx <final.docx> --pdf <final.pdf> --body-start-page <N> --max-bottom-gap 36`，确认核心指标全部归零：
-   - `validate.py` XSD `PASSED`、`zip_dirs=0`、`snapped_tbl_spacers=0`；
-   - `body_rgaps=0`、`tbl_rgaps=0`、`widegaps=0`、`num_splits=0`、`fig_splits=0`、`single_letter_splits=0`；
+1. 重跑 `audit_docx_layout.py --docx <final.docx> --pdf <final.pdf> --body-start-page <N> --max-bottom-gap 36 --strict-omml --check-metadata`，确认全部指标归零：
+   - `validate.py` XSD `PASSED`、`zip_dirs=0`、`snapped_tbl_spacers=0`、`wps_unsafe_italic_runs=0`、`nor_sty_conflicts=0`；
+   - **全页字形零破损**：`broken/empty=0`、`smp(>U+FFFF)=0`、`italic_si_units=0`；
+   - 动态行距扫描 `body_rgaps=0`、`tbl_rgaps=0`、`widegaps=0`、`num_splits=0`、`fig_splits=0`、`single_letter_splits=0`；
    - `pages_over_36pt=0`、`ref_tx0_spread <= 2.0pt`、`ref_rgaps=0`、`ref_widegaps=0`。
-2. 用 `read_file`（`ContentLayers=["page_image"]`）**逐页视觉通览**导出 PDF，高分辨率复核封面、单页目录、所有三线表页、配图页、参考文献页与末页，并保留 15–45 pt WPS 跨套件安全余量。
+2. 用 `read_file`（`ContentLayers=["page_image", "page_text"]`，公式页与重点页使用 `MediaResolution="high"`）**逐页视觉 + 文本提取双重通览**导出 PDF（注意：部分 PDF 光栅器可能隐藏坏 `ToUnicode` CMap，必须同时核验提取文本与 `broken/empty=0`！），并保留 `15–45 pt` WPS 跨套件安全余量。
 
 ---
 
 ## 随附资源索引
 
-- **DOCX + PDF 坐标体检脚本（含页底留白与参考文献核查）**：[scripts/audit_docx_layout.py](./scripts/audit_docx_layout.py)
-- **一键 OOXML 排版与参考文献/表后空段修复脚本**：[scripts/fix_docx_cjk.py](./scripts/fix_docx_cjk.py)
+- **DOCX + PDF 坐标、字形与元数据全维度体检脚本**：[scripts/audit_docx_layout.py](./scripts/audit_docx_layout.py)
+- **一键 OOXML 排版、OMML WPS 兼容、参考文献、表后空段与元数据修复脚本**：[scripts/fix_docx_cjk.py](./scripts/fix_docx_cjk.py)
 - **技术配图白边批量裁切脚本**：[scripts/trim_figure_margins.py](./scripts/trim_figure_margins.py)
-- **底层原理与 13 大避坑速查手册**：[references/ooxml_pitfalls.md](./references/ooxml_pitfalls.md)
+- **底层原理与 18 大避坑速查手册**：[references/ooxml_pitfalls.md](./references/ooxml_pitfalls.md)
+- **版本演进日志**：[CHANGELOG.md](./CHANGELOG.md)

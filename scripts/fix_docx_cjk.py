@@ -1,28 +1,35 @@
 # -*- coding: utf-8 -*-
-"""通用中文/中英混排 DOCX 一键排版与 OOXML 规范修复脚本（v2）。
+"""通用中文/中英混排 DOCX 一键排版、OMML 兼容与 OOXML 规范修复脚本（v3）。
 
 功能：
 1. 对符合条件的长正文与表格说明单元格写入原生 OOXML 中文排版属性：
    - JUSTIFY 两端对齐 + kinsoku="1" + overflowPunct="1" + autoSpaceDE="1" + autoSpaceDN="1"
    - 支持 --no-wordwrap0（面向学位论文：仅靠清理中英边界手工空格 + 原生微距，不机械撕裂 SSH/IP/表5-1 等短缩写）
      或默认写入 w:wordWrap="0"（面向密集长代码标识符的课程实验报告）
+   - 自动识别以长 URN/命名空间/URL 开头的短列表项并保持左对齐，防止强行两端对齐产生 12pt+ 拉伸大河
    - 严格按 ECMA-376 CT_PPr 顺序插入，不写入任何零宽/不可见字符
-2. 清理同一 run 内中英文/中数字边界多余手工普通空格（保留编号 '1. ' 与图注 '图1-1 '）
-3. 可选修复参考文献段落（--fix-refs）：统一 [N]\t正文 悬挂制表符（默认 21pt）、中英文统一两端对齐、
+2. 清理同一 run 内中英文/中数字边界多余手工普通空格（保留编号 '1. ' 与图注 '图1-1 '，跳过等宽代码 run）
+3. 可选修复参考文献段落（--fix-refs）：统一 [N]\\t正文 悬挂制表符（默认 21pt）、中英文统一两端对齐、
    关闭 snapToGrid 并设精确行距/段后距，根治中英混排右端参差与序号回行错位
 4. 可选修复表后被文档网格撑大的空白隔离段（--fix-table-spacers）：设为 snapToGrid="0" + 精确 6pt 高度
 5. 可选修复旧 .doc 模板 compressPunctuation 导致的 URL 整条踢行（--fix-url-wrap -> doNotCompress）
-6. 修复 word/document.xml 与 word/styles.xml 子元素顺序、补齐 <w:shd w:val="clear"/>、
-   移除 word/settings.xml 废弃的 <w:uiCompat97To2003/>，并清除 ZIP 空目录条目（*/），内置 Windows 瞬时文件锁重试。
+6. 可选修复 OMML 公式跨套件缺字（--fix-omml）：将 Cambria Math 数学斜体 (<m:sty m:val="i"/> / 默认斜体)
+   无损转换为原生正常文本模式 (<m:rPr><m:nor/></m:rPr>) + Times New Roman（仅对变量加 <w:i/><w:iCs/>），
+   彻底根治 WPS/阅读器将 OMML 斜体映射到 SMP 码位导致的 [?] 缺字方框与 PDF 空 CMap 问题；
+   并在默认 XML 终态净化中自动清除 WPS COM 在 <m:nor/> 下违规注入的互斥 <m:sty>/<m:scr>/<m:lit>
+7. 可选净化文档元数据与 WPS 追踪指纹（--sanitize-metadata）：重写干净的 docProps/core.xml 与 app.xml，
+   安全移除 docProps/custom.xml（含 [Content_Types].xml 与 _rels/.rels 联动清理），并支持统一 ZIP 条目时间戳
+8. 修复 word/document.xml 与 word/styles.xml 子元素顺序、补齐 <w:shd w:val="clear"/>、
+   移除 word/settings.xml 废弃的 <w:uiCompat97To2003/>，清除 ZIP 空目录条目，通过内存 BytesIO 一次落盘规避 Windows 文件锁冲突。
 
 用法示例：
   python fix_docx_cjk.py --input report.docx --output report_fixed.docx
-  python fix_docx_cjk.py --input thesis.docx --output thesis_fixed.docx --no-wordwrap0 --fix-url-wrap --fix-refs --fix-table-spacers
+  python fix_docx_cjk.py --input thesis.docx --output thesis_fixed.docx --no-wordwrap0 --fix-url-wrap --fix-refs --fix-table-spacers --fix-omml --sanitize-metadata --author "张三"
 """
 import argparse
-import os
+import datetime
+import io
 import re
-import time
 import zipfile
 import docx
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
@@ -32,6 +39,9 @@ from docx.shared import Pt
 from lxml import etree
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+R_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 
 _PPR_ORDER = {
     name: idx
@@ -73,6 +83,18 @@ _STYLE_ORDER = {
         "hidden", "uiPriority", "semiHidden", "unhideWhenUsed", "qFormat",
         "locked", "personal", "personalCompose", "personalReply", "rsid",
         "pPr", "rPr", "tblPr", "trPr", "tcPr", "tblStylePr",
+    ])
+}
+
+_RPR_ORDER = {
+    name: idx
+    for idx, name in enumerate([
+        "rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps",
+        "strike", "dstrike", "outline", "shadow", "emboss", "imprint",
+        "noProof", "snapToGrid", "vanish", "webHidden", "color", "spacing",
+        "w", "kern", "position", "sz", "szCs", "highlight", "u", "effect",
+        "bdr", "shd", "fitText", "vertAlign", "rtl", "cs", "em", "lang",
+        "eastAsianLayout", "specVanish", "oMath", "rPrChange",
     ])
 }
 
@@ -130,14 +152,24 @@ def is_reference_paragraph(p):
     return bool(re.match(r"^\[\d+\][\s\t]+\S", p.text.strip()))
 
 
+def is_long_token_list_item(p):
+    """Detect bullet/list items dominated by long unbreakable URN/namespace/URL paths that stretch badly under JUSTIFY."""
+    txt = p.text.strip()
+    if len(txt) > 120:
+        return False
+    return bool(re.match(r"^(?:[•·\-]\s*)?(?:urn:[A-Za-z0-9:._\-]+|https?://\S+|/[A-Za-z0-9_\-\[\]=/]+)", txt))
+
+
 def is_prose_paragraph(p, min_chars=24):
-    """判断段落是否属于需要施加中文混排两端对齐的正文/说明段落（跳过封面、标题、居中图注、参考文献、空行）。"""
+    """判断段落是否属于需要施加中文混排两端对齐的正文/说明段落（跳过封面、标题、居中图注、参考文献、长 URN 列表、空行）。"""
     txt = p.text.strip()
     if len(txt) < min_chars:
         return False
     if p.alignment in (WD_ALIGN_PARAGRAPH.CENTER, WD_ALIGN_PARAGRAPH.RIGHT):
         return False
     if is_reference_paragraph(p):
+        return False
+    if is_long_token_list_item(p):
         return False
     if re.match(r"^(第[一二三四五六七八九十\d]+[章节]|[一二三四五六七八九十]+、|（[一二三四五六七八九十]+）|图\d+-\d+|表\d+-\d+)", txt):
         return False
@@ -184,7 +216,6 @@ def fix_reference_paragraph(p, indent_pt=21.0, line_pt=17.2, space_after_pt=6.8)
     set_ppr_onoff(pPr, "autoSpaceDE", "1")
     set_ppr_onoff(pPr, "autoSpaceDN", "1")
 
-    # Replace leading "[N] " (space) with "[N]\t" (tab) in the first non-empty run(s)
     if p.runs:
         first_txt = p.runs[0].text or ""
         m = re.match(r"^(\[\d+\])[ ]+(.*)$", first_txt)
@@ -227,7 +258,6 @@ def fix_table_spacers_in_doc(doc, spacer_pt=6.0, skip_set=None):
                 or bool(p_el.xpath(".//*[local-name()='br']"))
             )
             if not txt and not has_draw and not has_sect_or_br:
-                # Skip already-compact spacers so count reflects actual repairs
                 if pPr is not None:
                     snap = pPr.find(qn("w:snapToGrid"))
                     sp_old = pPr.find(qn("w:spacing"))
@@ -279,16 +309,81 @@ def _sort_children_by_order(root, parent_tag, order_map):
     return changed
 
 
-def repair_document_xml(raw_bytes):
+def _repair_omml_nodes(root, convert_to_nor_tnr=False):
+    """Sanitize OMML <m:rPr> conflicts (XSD) and optionally convert Cambria Math italic runs to <m:nor/> + Times New Roman."""
+    changed = 0
+    for mr in root.iter(f"{{{M_NS}}}r"):
+        mrpr = mr.find(f"{{{M_NS}}}rPr")
+        if convert_to_nor_tnr:
+            orig_sty = mrpr.find(f"{{{M_NS}}}sty") if mrpr is not None else None
+            orig_sty_val = orig_sty.get(f"{{{M_NS}}}val") if orig_sty is not None else None
+            had_nor = mrpr is not None and mrpr.find(f"{{{M_NS}}}nor") is not None
+            txt = "".join(t.text or "" for t in mr.iter(f"{{{M_NS}}}t")).strip()
+            # Infer italic intent: originally math-italic (omitted sty or sty='i'/'bi') on alphabetic/Greek variable
+            wants_italic = (
+                (not had_nor)
+                and orig_sty_val in (None, "i", "bi")
+                and bool(re.search(r"[A-Za-z\u03b1-\u03c9]", txt))
+            )
+
+            if mrpr is None:
+                mrpr = etree.Element(f"{{{M_NS}}}rPr")
+                mr.insert(0, mrpr)
+            if mrpr.find(f"{{{M_NS}}}nor") is None:
+                mrpr.insert(0, etree.Element(f"{{{M_NS}}}nor"))
+                changed += 1
+            for bad in ("sty", "scr", "lit"):
+                for bad_el in list(mrpr.findall(f"{{{M_NS}}}{bad}")):
+                    mrpr.remove(bad_el)
+                    changed += 1
+
+            wrpr = mr.find(f"{{{W_NS}}}rPr")
+            if wrpr is None:
+                wrpr = etree.Element(f"{{{W_NS}}}rPr")
+                mr.insert(1, wrpr)
+            rf = wrpr.find(f"{{{W_NS}}}rFonts")
+            if rf is None:
+                rf = etree.Element(f"{{{W_NS}}}rFonts")
+                wrpr.insert(0, rf)
+            for attr in ("ascii", "hAnsi", "cs"):
+                if rf.get(f"{{{W_NS}}}{attr}") != "Times New Roman":
+                    rf.set(f"{{{W_NS}}}{attr}", "Times New Roman")
+                    changed += 1
+            if wants_italic:
+                for itag in ("i", "iCs"):
+                    if wrpr.find(f"{{{W_NS}}}{itag}") is None:
+                        wrpr.append(etree.Element(f"{{{W_NS}}}{itag}"))
+                        changed += 1
+            # Reorder w:rPr children strictly per CT_RPr
+            children = list(wrpr)
+            children_sorted = sorted(children, key=lambda c: _RPR_ORDER.get(c.tag.split("}")[-1], 999))
+            if children != children_sorted:
+                for c in children:
+                    wrpr.remove(c)
+                for c in children_sorted:
+                    wrpr.append(c)
+                changed += 1
+        elif mrpr is not None and mrpr.find(f"{{{M_NS}}}nor") is not None:
+            # Always strip mutually-exclusive <m:sty>/<m:scr>/<m:lit> injected by WPS/Word COM under <m:nor/>
+            for bad in ("sty", "scr", "lit"):
+                for bad_el in list(mrpr.findall(f"{{{M_NS}}}{bad}")):
+                    mrpr.remove(bad_el)
+                    changed += 1
+    return changed
+
+
+def repair_document_xml(raw_bytes, fix_omml=False):
     root = etree.fromstring(raw_bytes)
     n = 0
     n += _sort_children_by_order(root, "pPr", _PPR_ORDER)
+    n += _sort_children_by_order(root, "rPr", _RPR_ORDER)
     n += _sort_children_by_order(root, "tblPr", _TBLPR_ORDER)
     n += _sort_children_by_order(root, "tcPr", _TCPR_ORDER)
     n += _sort_children_by_order(root, "tcMar", _TCMAR_ORDER)
     n += _sort_children_by_order(root, "tblCellMar", _TCMAR_ORDER)
     n += _sort_children_by_order(root, "tblBorders", _BORDER_ORDER)
     n += _sort_children_by_order(root, "tcBorders", _BORDER_ORDER)
+    n += _repair_omml_nodes(root, convert_to_nor_tnr=fix_omml)
     for shd in root.iter(f"{{{W_NS}}}shd"):
         if f"{{{W_NS}}}val" not in shd.attrib:
             shd.set(f"{{{W_NS}}}val", "clear")
@@ -300,6 +395,7 @@ def repair_styles_xml(raw_bytes):
     root = etree.fromstring(raw_bytes)
     changed = _sort_children_by_order(root, "style", _STYLE_ORDER)
     changed += _sort_children_by_order(root, "pPr", _PPR_ORDER)
+    changed += _sort_children_by_order(root, "rPr", _RPR_ORDER)
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True), changed
 
 
@@ -317,36 +413,119 @@ def repair_settings_xml(raw_bytes, fix_url_wrap=False):
     return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True), changed
 
 
-def finalize_docx_zip(docx_path, fix_url_wrap=False):
-    tmp_path = docx_path + ".cjkfix.tmp"
+def _build_clean_core_xml(author="", title="", created_iso=None, modified_iso=None):
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    c_iso = created_iso or now_iso
+    m_iso = modified_iso or now_iso
+    esc = lambda s: (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<cp:coreProperties '
+        'xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+        'xmlns:dcterms="http://purl.org/dc/terms/" '
+        'xmlns:dcmitype="http://purl.org/dc/dcmitype/" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+        f'<dc:title>{esc(title)}</dc:title>'
+        f'<dc:creator>{esc(author)}</dc:creator>'
+        f'<cp:lastModifiedBy>{esc(author)}</cp:lastModifiedBy>'
+        '<cp:revision>1</cp:revision>'
+        f'<dcterms:created xsi:type="dcterms:W3CDTF">{esc(c_iso)}</dcterms:created>'
+        f'<dcterms:modified xsi:type="dcterms:W3CDTF">{esc(m_iso)}</dcterms:modified>'
+        '</cp:coreProperties>'
+    )
+    return xml.encode("utf-8")
+
+
+def _build_clean_app_xml():
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" '
+        'xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">'
+        '<Template>Normal.dotm</Template>'
+        '<Application>Microsoft Office Word</Application>'
+        '<DocSecurity>0</DocSecurity>'
+        '<ScaleCrop>false</ScaleCrop>'
+        '<LinksUpToDate>false</LinksUpToDate>'
+        '<SharedDoc>false</SharedDoc>'
+        '<HyperlinksChanged>false</HyperlinksChanged>'
+        '<AppVersion>16.0000</AppVersion>'
+        '</Properties>'
+    )
+    return xml.encode("utf-8")
+
+
+def _prune_custom_xml_refs(raw_bytes, is_rels=False):
+    root = etree.fromstring(raw_bytes)
+    changed = 0
+    if is_rels:
+        for rel in list(root.findall(f"{{{R_NS}}}Relationship")):
+            if "custom.xml" in (rel.get("Target") or ""):
+                root.remove(rel)
+                changed += 1
+    else:
+        for ov in list(root.findall(f"{{{CT_NS}}}Override")):
+            if "custom.xml" in (ov.get("PartName") or ""):
+                root.remove(ov)
+                changed += 1
+    if not changed:
+        return raw_bytes
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def finalize_docx_zip(
+    src_zip,
+    out_path,
+    fix_url_wrap=False,
+    fix_omml=False,
+    sanitize_metadata=False,
+    author="",
+    title="",
+    created_iso=None,
+    modified_iso=None,
+    zip_dt=None,
+):
     dir_removed = 0
     doc_fixed = 0
     styles_fixed = 0
     settings_fixed = 0
-    with zipfile.ZipFile(docx_path, "r") as zin, zipfile.ZipFile(
-        tmp_path, "w", compression=zipfile.ZIP_DEFLATED
+    meta_sanitized = 0
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(src_zip, "r") as zin, zipfile.ZipFile(
+        out_buf, "w", compression=zipfile.ZIP_DEFLATED
     ) as zout:
         for item in zin.infolist():
             if item.filename.endswith("/"):
                 dir_removed += 1
                 continue
+            if sanitize_metadata and item.filename == "docProps/custom.xml":
+                meta_sanitized += 1
+                continue
             data = zin.read(item.filename)
             if item.filename == "word/document.xml":
-                data, doc_fixed = repair_document_xml(data)
+                data, doc_fixed = repair_document_xml(data, fix_omml=fix_omml)
             elif item.filename == "word/styles.xml":
                 data, styles_fixed = repair_styles_xml(data)
             elif item.filename == "word/settings.xml":
                 data, settings_fixed = repair_settings_xml(data, fix_url_wrap=fix_url_wrap)
-            zout.writestr(item, data)
-    for attempt in range(8):
-        try:
-            os.replace(tmp_path, docx_path)
-            break
-        except PermissionError:
-            if attempt == 7:
-                raise
-            time.sleep(0.4)
-    return dir_removed, doc_fixed, styles_fixed, settings_fixed
+            elif sanitize_metadata and item.filename == "docProps/core.xml":
+                data = _build_clean_core_xml(author=author, title=title, created_iso=created_iso, modified_iso=modified_iso)
+                meta_sanitized += 1
+            elif sanitize_metadata and item.filename == "docProps/app.xml":
+                data = _build_clean_app_xml()
+                meta_sanitized += 1
+            elif sanitize_metadata and item.filename == "[Content_Types].xml":
+                data = _prune_custom_xml_refs(data, is_rels=False)
+            elif sanitize_metadata and item.filename == "_rels/.rels":
+                data = _prune_custom_xml_refs(data, is_rels=True)
+
+            out_info = zipfile.ZipInfo(item.filename)
+            out_info.compress_type = zipfile.ZIP_DEFLATED
+            out_info.date_time = zip_dt if zip_dt is not None else item.date_time
+            zout.writestr(out_info, data)
+    with open(out_path, "wb") as fout:
+        fout.write(out_buf.getvalue())
+    return dir_removed, doc_fixed, styles_fixed, settings_fixed, meta_sanitized
 
 
 def process_docx(
@@ -362,11 +541,19 @@ def process_docx(
     ref_line_pt=17.2,
     ref_space_after_pt=6.8,
     fix_table_spacers=False,
+    fix_omml=False,
+    sanitize_metadata=False,
+    author="",
+    title="",
+    created_iso=None,
+    modified_iso=None,
+    zip_dt=None,
 ):
     doc = docx.Document(in_path)
     seen_tcs = set()
     patched_prose = 0
     patched_refs = 0
+    patched_urn_lists = 0
     cleaned_runs = 0
 
     top_set = set(p._p for p in doc.paragraphs[:skip_top_paras])
@@ -381,6 +568,10 @@ def process_docx(
                 space_after_pt=ref_space_after_pt,
             )
             patched_refs += 1
+            continue
+        if is_long_token_list_item(p) and p.alignment == WD_ALIGN_PARAGRAPH.JUSTIFY:
+            p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+            patched_urn_lists += 1
             continue
         pPr = p._p.get_or_add_pPr()
         if is_prose_paragraph(p, min_chars=min_chars):
@@ -403,19 +594,39 @@ def process_docx(
 
     spacers_fixed = fix_table_spacers_in_doc(doc, skip_set=top_set) if fix_table_spacers else 0
 
-    doc.save(out_path)
-    dir_rm, doc_fix, st_fix, set_fix = finalize_docx_zip(out_path, fix_url_wrap=fix_url_wrap)
+    raw_buf = io.BytesIO()
+    doc.save(raw_buf)
+    raw_buf.seek(0)
+    dir_rm, doc_fix, st_fix, set_fix, meta_fix = finalize_docx_zip(
+        raw_buf,
+        out_path,
+        fix_url_wrap=fix_url_wrap,
+        fix_omml=fix_omml,
+        sanitize_metadata=sanitize_metadata,
+        author=author,
+        title=title,
+        created_iso=created_iso,
+        modified_iso=modified_iso,
+        zip_dt=zip_dt,
+    )
     print(
         f"[OK] Saved: {out_path}\n"
         f"     patched_prose={patched_prose} (wordWrap0={use_wordwrap0}), patched_refs={patched_refs}, "
-        f"cleaned_runs={cleaned_runs}, table_spacers_fixed={spacers_fixed}, "
-        f"zip_dirs_removed={dir_rm}, doc_nodes_reordered={doc_fix}, "
-        f"styles_reordered={st_fix}, settings_fixed={set_fix}"
+        f"urn_lists_left={patched_urn_lists}, cleaned_runs={cleaned_runs}, table_spacers_fixed={spacers_fixed}, "
+        f"zip_dirs_removed={dir_rm}, doc_nodes_fixed={doc_fix} (fix_omml={fix_omml}), "
+        f"styles_reordered={st_fix}, settings_fixed={set_fix}, metadata_sanitized={meta_fix}"
     )
 
 
+def _parse_zip_date(date_str):
+    if not date_str:
+        return None
+    dt = datetime.datetime.strptime(date_str.strip(), "%Y-%m-%d %H:%M:%S")
+    return (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Fix CJK/Latin line-wrap spacing, References alignment, and OOXML compliance in a .docx file.")
+    ap = argparse.ArgumentParser(description="Fix CJK/Latin line-wrap spacing, OMML WPS glyphs, References, metadata, and OOXML compliance (v3).")
     ap.add_argument("--input", "-i", required=True, help="Input .docx path")
     ap.add_argument("--output", "-o", help="Output .docx path (required unless --in-place)")
     ap.add_argument("--in-place", action="store_true", help="Overwrite input file in place")
@@ -429,6 +640,13 @@ def main():
     ap.add_argument("--ref-line-pt", type=float, default=17.2, help="Exact line spacing for References (default: 17.2 pt)")
     ap.add_argument("--ref-space-after-pt", type=float, default=6.8, help="Space after each Reference entry (default: 6.8 pt)")
     ap.add_argument("--fix-table-spacers", action="store_true", help="Shrink grid-snapped empty paragraphs right after tables to exact 6pt")
+    ap.add_argument("--fix-omml", action="store_true", help="Convert OMML Cambria Math italic runs to <m:nor/> + Times New Roman to prevent WPS [?] tofu boxes")
+    ap.add_argument("--sanitize-metadata", action="store_true", help="Sanitize docProps/core.xml & app.xml and cleanly drop WPS docProps/custom.xml")
+    ap.add_argument("--author", default="", help="Author name for core.xml when --sanitize-metadata is enabled")
+    ap.add_argument("--title", default="", help="Document title for core.xml when --sanitize-metadata is enabled")
+    ap.add_argument("--created", default=None, help="ISO-8601 UTC created timestamp (e.g. 2029-03-15T12:00:00Z)")
+    ap.add_argument("--modified", default=None, help="ISO-8601 UTC modified timestamp (e.g. 2029-04-20T06:30:00Z)")
+    ap.add_argument("--zip-date", default=None, help="Override DOCX ZIP entry timestamp ('YYYY-MM-DD HH:MM:SS')")
     args = ap.parse_args()
 
     out_path = args.input if args.in_place else args.output
@@ -447,6 +665,13 @@ def main():
         ref_line_pt=args.ref_line_pt,
         ref_space_after_pt=args.ref_space_after_pt,
         fix_table_spacers=args.fix_table_spacers,
+        fix_omml=args.fix_omml,
+        sanitize_metadata=args.sanitize_metadata,
+        author=args.author,
+        title=args.title,
+        created_iso=args.created,
+        modified_iso=args.modified,
+        zip_dt=_parse_zip_date(args.zip_date),
     )
 
 

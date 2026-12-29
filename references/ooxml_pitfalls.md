@@ -1,6 +1,6 @@
 # 中文技术类 Word（OOXML）排版避坑与底层原理手册
 
-本手册沉淀了实验报告、课程设计与本科/研究生毕业论文实战中高频出现、仅靠常规 Word 界面操作难以定位的 **13 类底层 OOXML 与排版陷阱**及其零副作用原生解法。
+本手册沉淀了实验报告、课程设计与本科/研究生毕业论文实战中高频出现、仅靠常规 Word 界面操作难以定位的 **18 类底层 OOXML、OMML、字体与排版陷阱**及其零副作用原生解法。
 
 ## 目录
 1. [行尾假空白与行内拉伸巨缝的真相](#1-行尾一大截空白但按退格直接删到前面汉字的真相)
@@ -16,6 +16,11 @@
 11. [参考文献（`GB/T 7714`）中英混排对齐、悬挂制表符与长 URL 拉伸治理](#11-参考文献gbt-7714中英混排对齐悬挂制表符与长-url-拉伸治理)
 12. [学术三线表窄列拉伸与行内等宽代码视觉等高](#12-学术三线表窄列拉伸与行内等宽代码视觉等高)
 13. [单页目录（TOC）配置与 Word COM 刷新终态顺序](#13-单页目录toc配置与-word-com-刷新终态顺序)
+14. [OMML 公式在 WPS 中变 `[?]` 缺字方框与 PDF 空 CMap 的根因及终极解法](#14-omml-公式在-wps-中变--缺字方框与-pdf-空-cmap-的根因及终极解法)
+15. [`docGrid` 1.5 倍行距下固定 `dy < 22 pt` 导致 73% 正文行漏检的审计盲区](#15-docgrid-15-倍行距下固定-dy--22-pt-导致-73-正文行漏检的审计盲区)
+16. [数字与 SI 单位误斜体、纯实测数值滥用等宽字体及英文作者误用仿宋](#16-数字与-si-单位误斜体纯实测数值滥用等宽字体及英文作者误用仿宋)
+17. [长 URN/命名空间列表大河、表格单字孤行与短代码块跨页残段治理](#17-长-urn命名空间列表大河表格单字孤行与短代码块跨页残段治理)
+18. [DOCX/PDF 元数据、WPS 追踪指纹（`custom.xml`）与学术时间线一致性净化](#18-docxpdf-元数据wps-追踪指纹customxml与学术时间线一致性净化)
 
 ---
 
@@ -165,3 +170,60 @@
   3. **Word COM 刷新目录与域并保存**（基于最终 `doNotCompress` 版面计算 100% 准确页码）；
   4. **二次 OOXML 终态后处理**（清除 Word COM 回写的 `uiCompat97To2003`、乱序节点与 ZIP 目录项，含 Windows Defender 瞬时文件锁重试）；
   5. **Word COM 以只读模式（`ReadOnly=$true`）打开导出验证 PDF**，确保落盘 `.docx` 保持 100% 纯净并随时通过 `validate.py` 严格 XSD 校验。
+
+
+---
+
+## 14. OMML 公式在 WPS 中变 `[?]` 缺字方框与 PDF 空 CMap 的根因及终极解法
+
+- **现象**：在 `python-docx` 中手写或通过工具生成原生 OOXML OMML 公式（`<m:oMathPara>` / `<m:oMath>`），采用标准 `<m:sty m:val="i"/>`（或省略 `<m:sty>` 的默认数学斜体）+ `Cambria Math` 字体。用部分 PDF 光栅器看渲染图似乎正常，但一在 **WPS Writer**、浏览器 PDF 查看器中打开，所有斜体数学变量（如 `t`、`T`、`τ`）全部变成 **`[?]` 缺字方框**，且从 PDF 复制公式时变量彻底丢失（`pdfplumber` 提取为空串 `''`）！
+- **深层根因**：
+  1. OMML 数学斜体引擎在渲染默认斜体/ `<m:sty m:val="i"/>` 时，会把普通 ASCII/希腊字母（`t` `0x74`、`T` `0x54`、`τ` `0x3C4`）自动重映射到 Unicode 扩展平面（SMP）的 Mathematical Alphanumeric Symbols（`U+1D461`、`U+1D447`、`U+1D70F`）；
+  2. WPS Office 导出 PDF 或在不同字库环境下渲染 `Cambria Math` 子集时，这些 SMP 码位常缺失 `ToUnicode` CMap 或缺少有效字形回退，导致界面直接呈现 `[?]` 豆腐块；
+  3. **次生 XSD 坑**：即使改用了正常文本模式 `<m:rPr><m:nor/></m:rPr>`，WPS/Word COM 在刷新目录并执行 `$doc.Save()` 时，仍可能在 `<m:nor/>` 节点下自动补写 `<m:sty m:val="p"/>`、`<m:scr>` 或 `<m:lit>`，直接触发 ECMA-376 `CT_RPR` 互斥约束导致 `validate.py` 严格 XSD 校验失败！
+- **终极零副作用解法**：
+  1. 对 OMML 内所有 `<m:r>` 启用正常文本模式 `<m:rPr><m:nor/></m:rPr>`（彻底关闭 SMP 扩展区重映射），并将 `<w:rPr>` 字体统一设为标准 BMP 字体 **`Times New Roman`**，仅对数学变量（`t`、`T`、`τ` 等）显式加 `<w:i/><w:iCs/>`（数字、运算符、期望算子 `E`、大写 `Δ`、下标 `SNMP`/`net` 保持正体），同时完好保留 `<m:f>` 堆叠分式与 `<m:sSub>` 真下标（可直接运行 `fix_docx_cjk.py --fix-omml` 一键转换）；
+  2. 在二次 OOXML 终态后处理中，自动删除 `<m:nor/>` 同级下的互斥 `<m:sty>`/`<m:scr>`/`<m:lit>`，保证 100% 通过 `validate.py` XSD；
+  3. **验收必须双重核验**：不能只看渲染缩略图，必须同时运行 `audit_docx_layout.py --strict-omml` 确认 `broken/empty=0`、`smp(>U+FFFF)=0`、`cambria_chars=0` 且 `pdfplumber` 提取的字符为真实 BMP `0x74`/`0x54`/`0x3c4`。
+
+---
+
+## 15. `docGrid` 1.5 倍行距下固定 `dy < 22 pt` 导致 73% 正文行漏检的审计盲区
+
+- **现象**：旧版 `audit_docx_layout.py` 报告 `body_rgaps=0 | widegaps=0 | fig_splits=0 | ALL CHECKS PASSED!`，但人工翻阅 PDF 却在正文中肉眼看到 `12.0 pt` 拉伸大河与 `如表 / 5-4` 跨行拆断。
+- **根因**：中文高校论文模板常带 `<w:docGrid w:linePitch="312"/>`（单网格行 `15.6 pt`），在正文 `1.5` 倍行距下，相邻两行基线间距实测为 **`dy = 23.4 pt`**（含上标或混排时高达 `24.4–26.4 pt`）。硬编码 `if dy < 22.0:` 会将超过 **72.8%** 的连续正文行对直接跳过！
+- **解法**：`audit_docx_layout.py` v3 已改为从 `word/document.xml` 的 `<w:docGrid w:linePitch>` 动态推算连续行距上限 `max_body_dy = max(22.0, round(line_pitch_pt * 1.75, 1))`（如 `312 dxa → 27.3 pt`），并同步从 `<w:pgMar w:left>` 动态读取页面左边距，彻底消除高行距正文盲区（亦支持 `--max-body-dy` 与 `--widegap-threshold` 手动微调）。
+
+---
+
+## 16. 数字与 SI 单位误斜体、纯实测数值滥用等宽字体及英文作者误用仿宋
+
+1. **数字与 SI 单位误斜体（违背 `GB/T 3102.11` / `ISO 80000`）**：
+   - 编写 Markdown→DOCX 行内公式解析器（如 `$T = 5\text{ s}$`、`$15\text{ s}$`、`$30\text{ s}$`）时，若正则只匹配 `T = N\text{ s}` 而将独立 `$15\text{ s}$` 丢进兜底 `italic=True` 分支，就会出现 `5 s` 正体而紧邻的 `15 s`、`30 s` 全斜体的低级错误。
+   - **解法**：解析器必须将数字、SI 单位、`\text{...}`、期望算子 `E`、大写 `Δ` 及运算符严格设为正体，仅单字母变量与小写希腊变量设为斜体；`audit_docx_layout.py` v3 已内置 `italic_si_units` 启发式巡检自动抓虫。
+2. **表格与正文纯物理实测数值滥用等宽代码字体**：
+   - 许多作者在 Markdown 里习惯把实测数字也包在反引号内（如 `` `4672.40` ``、`` `134.3×` ``），导致同一张学术三线表内理论值用 `Times New Roman` 衬线体、相邻实测值却用 `Consolas` 无衬线等宽体，视觉极度割裂。反引号仅应用于真实命令、路径、配置关键字与代码标识符，纯测量数值统一用正体 `Times New Roman`。
+3. **英文摘要作者行误套中文字体**：
+   - 复用中文摘要作者行渲染函数时，容易把英文作者行（如 `Communication Engineering  WU Jun-hui`）也硬编码为 `仿宋`，呈现细瘦怪异的仿宋西文字形；英文题目、英文作者行与英文摘要必须统一指定 `Times New Roman`。
+
+---
+
+## 17. 长 URN/命名空间列表大河、表格单字孤行与短代码块跨页残段治理
+
+1. **长 URN / 命名空间列表强行两端对齐产生 `12 pt` 大河**：
+   - 如 `• urn:nokia.com:srlinux:chassis:interfaces（协同 interfaces-vlans 与 interfaces-nbr 子模块）`，无空格超长前缀 + 模块名掉行后，剩余少量汉字会被 `JUSTIFY` 拉散出 `9–12 pt` 巨缝。`fix_docx_cjk.py` v3 已自动识别以长 `urn:` / URL / 路径开头的列表项并保持左对齐。
+2. **学术三线表多行单字孤行**：
+   - 当某列恰好比内容短 1 个字符时，极易出现 `平均耗 / 时`、`40 余 / 行）`、`2.31 s 清 / 除` 等刺眼单字孤行；通过微调列宽权重（±0.2–0.4 相对权）或精简 1 字即可让整表紧凑美观且稳居单页。
+3. **短代码块 `3+2` 拆页与 `except:` 2 行残段**：
+   - 若将 `>= 4` 行的所有代码块一刀切拆表跨页，5 行配置块易被切成 `3+2` 跨页；而长 Python 代码块若在 `except:` 后分页，会把 2 行异常体孤立在下一页顶部。建议 `<= 6` 行短代码块保持单单元格 `cantSplit` + `snapToGrid=0` 整块落页，长代码块拆表时额外对 `except:`/`else:`/`finally:` 子句头绑定 `keep_with_next`。
+
+---
+
+## 18. DOCX/PDF 元数据、WPS 追踪指纹（`custom.xml`）与学术时间线一致性净化
+
+- **常见隐蔽泄露**：
+  1. 用 WPS/Word COM 刷新目录并保存后，`docProps/core.xml` 会写入本机操作系统登录名与当天构建日期，`docProps/app.xml` 会写入 WPS 内部版本 GUID 及失真字数统计（如 `<Words>85</Words>`），`docProps/custom.xml` 会注入 `KSOProductBuildVer` 与 `ICV` 追踪字段；
+  2. 导出的 PDF 会在 `/CreationDate`、`/ModDate`、`/Creator` 及 XMP 元数据包中留下 WPS 标识与真实构建日期。
+- **一键净化方案**：
+  - 使用 `fix_docx_cjk.py --sanitize-metadata --author "<作者>" --title "<题目>" --created <ISO> --modified <ISO> --zip-date "<YYYY-MM-DD HH:MM:SS>"` 自动重写 `core.xml`/`app.xml`、安全删除 `docProps/custom.xml` 并联动剔除 `[Content_Types].xml` 与 `_rels/.rels` 中的残留引用（确保严格 XSD `validate.py` 通过），同时在内存中通过 `BytesIO` 一次落盘规避 Windows Defender 瞬时文件锁；
+  - 导出 PDF 后可用 `pypdf` 覆写 `/Author`、`/Creator`、`/CreationDate`、`/ModDate` 并移除 XMP 残留，再用 `audit_docx_layout.py --check-metadata --forbid-year <YYYY>` 做交付前终检。

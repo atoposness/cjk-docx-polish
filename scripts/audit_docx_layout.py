@@ -1,23 +1,27 @@
 # -*- coding: utf-8 -*-
-"""通用中文技术类 DOCX + PDF 坐标级排版体检脚本（v2）。
+"""通用中文技术类 DOCX + PDF 坐标级排版体检脚本（v3）。
 
 检查维度：
 1. DOCX XML 静态体检：
    - ZIP 目录项、红字提示、占位符、隐藏断行字符（ZWSP/ZWNJ/SHY/NBSP）、wordWrap=0 统计、图/表编号提取
    - 文档网格（docGrid linePitch）、characterSpacingControl（compressPunctuation 预警）及表后网格撑大空段检测
-2. 联动 docx 技能 validate.py 执行严格 OOXML XSD 校验（若本机已安装）；
-3. PDF 坐标级版式体检（通过 Word COM 导出或读取已有 PDF）：
-   - 总页数区间检查、第 2 页空白检查（可选）
-   - 封面水平下划线右端对齐度 (x1)
-   - 嵌套表格跨页截断检测（检测无重复表头的跨页表格）
-   - 行尾假空白 (rgap > 12pt) 与行内拉伸巨缝 (> 6.5pt)
-   - 数字/正负号/图表号跨行撕裂、单字母孤儿断行检测
-   - 正文逐页页底留白扫描（自动识别下一页面起始的 [IMG]/[TBL]/标题诱因，支持 --max-bottom-gap 阈值校验）
-   - 参考文献页全量坐标体检（自动检测“参考文献”页，核查左端悬挂对齐 tx0 偏差、非末行右端参差及行内拉伸巨缝）
+   - OMML 公式合规与跨套件安全扫描：检测 WPS 易触发 [?] 缺字的 Cambria Math 数学斜体 (<m:sty m:val="i"/> / 默认斜体)
+     及 WPS COM 保存时在 <m:nor/> 下违规注入的 <m:sty>/<m:scr>/<m:lit>
+   - 文档元数据与隐私指纹体检（--check-metadata / --forbid-year）：核查 core.xml、app.xml 与 custom.xml WPS 追踪字段
+2. 联动 docx 技能 validate.py 执行严格 OOXML XSD 校验（缺失时自动退回内置 CT_PPr/CT_Style/CT_Shd 顺序检查）；
+3. PDF 坐标级与字形级全维度体检（通过 Word COM 只读导出或读取已有 PDF）：
+   - 全页字形与 ToUnicode CMap 体检：捕获任何空字符 ''、替换符 U+FFFD、SMP 扩展区数学码位 (>U+FFFF) 与可疑 CambriaMath 子集
+   - 科技排版单位误斜体启发式预警（如 15 s、30 ms 等数字+SI单位误用斜体，违背 GB/T 3102.11）
+   - 总页数区间检查、第 2 页空白检查（可选）、封面水平下划线右端对齐度 (x1)
+   - 嵌套表格跨页截断检测、单元格行尾假空白与数字撕裂检测
+   - 动态适配 docGrid 1.5× 行距（消除旧版固定 dy<22pt 漏检 73% 正文行的盲区）：扫描行尾假空白、行内拉伸巨缝、数字/图表号跨行撕裂与单字母孤儿断行
+   - 正文逐页页底留白扫描（自动识别下一页起始的 [IMG]/[TBL]/标题诱因，支持 --max-bottom-gap 阈值校验）
+   - 参考文献页全量坐标体检（悬挂左对齐 tx0 偏差、非末行右端参差、行内拉伸巨缝）
+   - 可选 PDF 元数据与 XMP 审计（需 pypdf）
 
 用法示例：
-  python audit_docx_layout.py --docx report.docx --export-pdf
-  python audit_docx_layout.py --docx thesis.docx --pdf thesis.pdf --body-start-page 6 --max-bottom-gap 36
+  python audit_docx_layout.py --docx thesis.docx --export-pdf --body-start-page 6 --report-gaps --max-bottom-gap 36
+  python audit_docx_layout.py --docx thesis.docx --pdf thesis.pdf --body-start-page 6 --max-bottom-gap 36 --widegap-threshold 7.5 --check-metadata
 """
 import argparse
 import os
@@ -29,6 +33,10 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+DC = "{http://purl.org/dc/elements/1.1/}"
+CP = "{http://schemas.openxmlformats.org/package/2006/metadata/core-properties}"
+DCTERMS = "{http://purl.org/dc/terms/}"
 DEFAULT_VALIDATOR = os.path.join(
     os.path.expanduser("~"), ".gemini", "config", "skills", "docx", "scripts", "office", "validate.py"
 )
@@ -48,16 +56,23 @@ def export_pdf_via_word(docx_path, out_pdf):
 
 
 def _extract_docx_layout_meta(root, settings_xml):
-    """Extract bottom margin (pt), docGrid linePitch, characterSpacingControl, and grid-snapped table spacers."""
+    """Extract bottom margin (pt), left margin (pt), docGrid linePitch, characterSpacingControl, and grid-snapped table spacers."""
     bottom_margin_pt = 72.0
+    left_margin_pt = 85.0
     doc_grids = []
     for sp in root.iter(W + "sectPr"):
         pm = sp.find(W + "pgMar")
-        if pm is not None and pm.get(W + "bottom"):
-            try:
-                bottom_margin_pt = int(pm.get(W + "bottom")) / 20.0
-            except ValueError:
-                pass
+        if pm is not None:
+            if pm.get(W + "bottom"):
+                try:
+                    bottom_margin_pt = int(pm.get(W + "bottom")) / 20.0
+                except ValueError:
+                    pass
+            if pm.get(W + "left"):
+                try:
+                    left_margin_pt = int(pm.get(W + "left")) / 20.0
+                except ValueError:
+                    pass
         dg = sp.find(W + "docGrid")
         if dg is not None:
             lp = dg.get(W + "linePitch")
@@ -78,7 +93,6 @@ def _extract_docx_layout_meta(root, settings_xml):
     snapped_tbl_spacers = 0
     if body is not None:
         children = list(body)
-        # Skip Section 1 (cover page) when document has multiple sections
         has_multi_sec = sum(1 for _ in root.iter(W + "sectPr")) > 1
         past_cover = not has_multi_sec
         for idx in range(len(children) - 1):
@@ -108,27 +122,111 @@ def _extract_docx_layout_meta(root, settings_xml):
                     if not is_exact_small and (snap is None or snap.get(W + "val") != "0"):
                         snapped_tbl_spacers += 1
 
+    # Compute dynamic body line-spacing ceiling from docGrid linePitch (dxa -> pt)
+    max_pitch_pt = max((int(lp) / 20.0 for lp in doc_grids if lp.isdigit()), default=15.6)
+    recommended_max_dy = max(22.0, round(max_pitch_pt * 1.75, 1))
+
     return {
         "bottom_margin_pt": bottom_margin_pt,
+        "left_margin_pt": left_margin_pt,
         "doc_grids": sorted(set(doc_grids)),
+        "recommended_max_dy": recommended_max_dy,
         "csc_val": csc_val,
         "has_uicompat": has_uicompat,
         "snapped_tbl_spacers": snapped_tbl_spacers,
     }
 
 
-def audit_docx_xml(docx_path, validator_path=DEFAULT_VALIDATOR):
+def _audit_omml_runs(root):
+    """Inspect OMML <m:r> nodes for WPS-unsafe math-italic SMP mapping and ECMA-376 <m:nor/> conflicts."""
+    total_omath = sum(1 for _ in root.iter(M + "oMath"))
+    unsafe_italic_runs = 0
+    nor_conflict_runs = 0
+    cambria_runs = 0
+
+    for mr in root.iter(M + "r"):
+        mrpr = mr.find(M + "rPr")
+        wrpr = mr.find(W + "rPr")
+        has_nor = mrpr is not None and mrpr.find(M + "nor") is not None
+        sty = mrpr.find(M + "sty") if mrpr is not None else None
+        sty_val = sty.get(M + "val") if sty is not None else None
+        if has_nor and any(mrpr.find(M + bad) is not None for bad in ("sty", "scr", "lit")):
+            nor_conflict_runs += 1
+        rf = wrpr.find(W + "rFonts") if wrpr is not None else None
+        font_names = " ".join(
+            (rf.get(W + attr) or "") for attr in ("ascii", "hAnsi", "cs")
+        ).lower() if rf is not None else ""
+        if "cambria math" in font_names:
+            cambria_runs += 1
+        # Without <m:nor/>, OMML defaults to math-italic (or sty='i'/'bi'), which WPS maps to SMP glyphs
+        txt = "".join(t.text or "" for t in mr.iter(M + "t"))
+        has_alpha = bool(re.search(r"[A-Za-z\u0370-\u03ff]", txt))
+        if (not has_nor) and has_alpha and sty_val in (None, "i", "bi"):
+            unsafe_italic_runs += 1
+
+    return {
+        "total_omath": total_omath,
+        "unsafe_italic_runs": unsafe_italic_runs,
+        "nor_conflict_runs": nor_conflict_runs,
+        "cambria_runs": cambria_runs,
+    }
+
+
+def _audit_docx_metadata(z, forbid_year=None):
+    """Audit docProps/core.xml, app.xml, custom.xml, and ZIP entry years."""
+    meta_warns = []
+    info = {"creator": "", "lastModifiedBy": "", "created": "", "modified": "", "app": "", "has_custom_xml": False, "zip_years": []}
+
+    names = set(z.namelist())
+    info["zip_years"] = sorted({i.date_time[0] for i in z.infolist() if not i.filename.endswith("/")})
+    if forbid_year and forbid_year in info["zip_years"]:
+        meta_warns.append(f"DOCX ZIP entries contain forbidden year {forbid_year}: {info['zip_years']}")
+
+    if "docProps/core.xml" in names:
+        croot = ET.fromstring(z.read("docProps/core.xml"))
+        for key, tag in [
+            ("creator", DC + "creator"),
+            ("lastModifiedBy", CP + "lastModifiedBy"),
+            ("created", DCTERMS + "created"),
+            ("modified", DCTERMS + "modified"),
+        ]:
+            el = croot.find(tag)
+            info[key] = (el.text or "").strip() if el is not None else ""
+        if forbid_year:
+            fy = str(forbid_year)
+            if fy in info["created"] or fy in info["modified"]:
+                meta_warns.append(f"core.xml contains year {fy}: created={info['created']!r}, modified={info['modified']!r}")
+
+    if "docProps/app.xml" in names:
+        aroot = ET.fromstring(z.read("docProps/app.xml"))
+        app_el = next((e for e in aroot if e.tag.endswith("}Application")), None)
+        info["app"] = (app_el.text or "").strip() if app_el is not None else ""
+        if "wps" in info["app"].lower() or "kingsoft" in info["app"].lower():
+            meta_warns.append(f"app.xml leaks WPS/Kingsoft fingerprint: {info['app']!r}")
+
+    if "docProps/custom.xml" in names:
+        info["has_custom_xml"] = True
+        raw_custom = z.read("docProps/custom.xml").decode("utf-8", errors="ignore")
+        if "KSOProductBuildVer" in raw_custom or "ICV" in raw_custom:
+            meta_warns.append("docProps/custom.xml leaks WPS tracking fields (KSOProductBuildVer/ICV)")
+
+    return info, meta_warns
+
+
+def audit_docx_xml(docx_path, validator_path=DEFAULT_VALIDATOR, check_metadata=False, forbid_year=None, strict_omml=False):
     print(f"=== [1/3] DOCX XML Audit: {os.path.basename(docx_path)} ===")
     issues = []
     with zipfile.ZipFile(docx_path) as z:
         dir_entries = [i.filename for i in z.infolist() if i.filename.endswith("/")]
         doc_xml = z.read("word/document.xml")
         settings_xml = z.read("word/settings.xml") if "word/settings.xml" in z.namelist() else None
+        meta_info, meta_warns = _audit_docx_metadata(z, forbid_year=forbid_year)
     if dir_entries:
         issues.append(f"ZIP contains {len(dir_entries)} directory entries")
 
     root = ET.fromstring(doc_xml)
     meta = _extract_docx_layout_meta(root, settings_xml)
+    omml = _audit_omml_runs(root)
 
     red_runs = []
     for r in root.iter(W + "r"):
@@ -158,9 +256,36 @@ def audit_docx_xml(docx_path, validator_path=DEFAULT_VALIDATOR):
 
     print(f"  zip_dirs={len(dir_entries)} | red_runs={len(red_runs)} | wordWrap0={wrap0} | figs={len(figs)} | tbls={len(tbls)}")
     print(
-        f"  docGrid_linePitch={meta['doc_grids']} | charSpacingCtrl={meta['csc_val']} | "
-        f"uiCompat97={meta['has_uicompat']} | snapped_tbl_spacers={meta['snapped_tbl_spacers']}"
+        f"  docGrid_linePitch={meta['doc_grids']} (auto_max_dy={meta['recommended_max_dy']}pt) | "
+        f"charSpacingCtrl={meta['csc_val']} | uiCompat97={meta['has_uicompat']} | snapped_tbl_spacers={meta['snapped_tbl_spacers']}"
     )
+    if omml["total_omath"] > 0:
+        print(
+            f"  OMML: equations={omml['total_omath']} | wps_unsafe_italic_runs={omml['unsafe_italic_runs']} | "
+            f"nor_sty_conflicts={omml['nor_conflict_runs']} | cambria_runs={omml['cambria_runs']}"
+        )
+        if omml["nor_conflict_runs"] > 0:
+            issues.append(f"OMML <m:nor/> conflicts with <m:sty>/<m:scr>/<m:lit> ({omml['nor_conflict_runs']} runs) — breaks XSD")
+        if omml["unsafe_italic_runs"] > 0:
+            msg = (
+                f"OMML has {omml['unsafe_italic_runs']} math-italic run(s) without <m:nor/> "
+                "(WPS maps these to SMP glyphs that can render as [?] tofu boxes; run fix_docx_cjk.py --fix-omml)"
+            )
+            if strict_omml:
+                issues.append(msg)
+            else:
+                print(f"  [HINT] {msg}")
+
+    if check_metadata or forbid_year:
+        print(
+            f"  Metadata: creator={meta_info['creator']!r} | modifiedBy={meta_info['lastModifiedBy']!r} | "
+            f"created={meta_info['created']!r} | modified={meta_info['modified']!r} | "
+            f"app={meta_info['app']!r} | custom_xml={meta_info['has_custom_xml']} | zip_years={meta_info['zip_years']}"
+        )
+        for mw in meta_warns:
+            print(f"  [WARN metadata] {mw}")
+            issues.append(mw)
+
     if meta["csc_val"] == "compressPunctuation" and has_urls:
         print("  [HINT] settings.xml uses compressPunctuation with URLs; switch to doNotCompress if hyphenated URLs kick to next line.")
     if meta["snapped_tbl_spacers"] > 0:
@@ -180,7 +305,51 @@ def audit_docx_xml(docx_path, validator_path=DEFAULT_VALIDATOR):
         if res.returncode != 0:
             issues.append("OOXML XSD validation FAILED (exit != 0)")
     else:
-        print("=== [2/3] OOXML XSD Validation skipped (validate.py not found) ===")
+        print("=== [2/3] Built-in OOXML Order Check (validate.py not found) ===")
+        ppr_order = {
+            n: i for i, n in enumerate([
+                "pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr",
+                "widowControl", "numPr", "suppressLineNumbers", "pBdr", "shd", "tabs",
+                "suppressAutoHyphens", "kinsoku", "wordWrap", "overflowPunct",
+                "topLinePunct", "autoSpaceDE", "autoSpaceDN", "bidi", "adjustRightInd",
+                "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents",
+                "suppressOverlap", "jc", "textDirection", "textAlignment",
+                "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr",
+                "sectPr", "pPrChange",
+            ])
+        }
+        style_order = {
+            n: i for i, n in enumerate([
+                "name", "aliases", "basedOn", "next", "link", "autoRedefine",
+                "hidden", "uiPriority", "semiHidden", "unhideWhenUsed", "qFormat",
+                "locked", "personal", "personalCompose", "personalReply", "rsid",
+                "pPr", "rPr", "tblPr", "trPr", "tcPr", "tblStylePr",
+            ])
+        }
+        ppr_bad = sum(
+            1 for p in root.iter(W + "pPr")
+            if [ppr_order.get(c.tag.split("}")[-1], 999) for c in list(p)]
+            != sorted(ppr_order.get(c.tag.split("}")[-1], 999) for c in list(p))
+        )
+        style_bad = 0
+        with zipfile.ZipFile(docx_path) as z:
+            if "word/styles.xml" in z.namelist():
+                sroot = ET.fromstring(z.read("word/styles.xml"))
+                style_bad = sum(
+                    1 for s in sroot.iter(W + "style")
+                    if [style_order.get(c.tag.split("}")[-1], 999) for c in list(s)]
+                    != sorted(style_order.get(c.tag.split("}")[-1], 999) for c in list(s))
+                )
+        shd_bad = sum(1 for s in root.iter(W + "shd") if (W + "val") not in s.attrib)
+        print(f"  pPr_bad={ppr_bad} | style_bad={style_bad} | shd_no_val={shd_bad} | uiCompat97={meta['has_uicompat']}")
+        if ppr_bad:
+            issues.append(f"Misordered CT_PPr elements in document.xml: {ppr_bad}")
+        if style_bad:
+            issues.append(f"Misordered CT_Style elements in styles.xml: {style_bad}")
+        if shd_bad:
+            issues.append(f"<w:shd> missing required w:val: {shd_bad}")
+        if meta["has_uicompat"]:
+            issues.append("Deprecated <w:uiCompat97To2003/> found in word/settings.xml")
 
     return issues, meta
 
@@ -195,6 +364,34 @@ def _group_chars_into_lines(chars, y_tol=4.0):
     return [sorted(ln, key=lambda x: x["x0"]) for ln in lines]
 
 
+def _audit_pdf_metadata(pdf_path, forbid_year=None):
+    """Optionally inspect PDF Info dict and XMP packet using pypdf if installed."""
+    warns = []
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return None, warns
+
+    reader = PdfReader(pdf_path)
+    md = reader.metadata or {}
+    info = {
+        "author": str(md.get("/Author", "")),
+        "creator": str(md.get("/Creator", "")),
+        "producer": str(md.get("/Producer", "")),
+        "creation_date": str(md.get("/CreationDate", "")),
+        "mod_date": str(md.get("/ModDate", "")),
+        "has_xmp": reader.xmp_metadata is not None,
+    }
+    if any(k in (info["creator"] + info["producer"]).lower() for k in ("wps", "kingsoft")):
+        warns.append(f"PDF metadata leaks WPS/Kingsoft: Creator={info['creator']!r}, Producer={info['producer']!r}")
+    if forbid_year:
+        fy = str(forbid_year)
+        for field in ("creation_date", "mod_date"):
+            if fy in info[field]:
+                warns.append(f"PDF {field} contains forbidden year {fy}: {info[field]!r}")
+    return info, warns
+
+
 def _audit_references_pages(pdf, ref_page_indices, issues):
     """Audit References pages: hanging-indent left alignment (tx0), right-edge uniformity, and wide word gaps."""
     ref_tx0s = []
@@ -207,7 +404,6 @@ def _audit_references_pages(pdf, ref_page_indices, issues):
         h = page.height
         chars = [c for c in page.chars if c["text"] not in ("\n", "\r") and c["top"] < h - 65]
         lines = _group_chars_into_lines(chars, y_tol=4.0)
-        # Skip the centered heading "参考文献"
         ref_lines = []
         for ln in lines:
             txt = "".join(c["text"] for c in ln).strip()
@@ -217,12 +413,10 @@ def _audit_references_pages(pdf, ref_page_indices, issues):
         if not ref_lines:
             continue
 
-        # Estimate left margin (x0 of [N]) and right margin (max x1 of full lines)
         left_margin = min(ln[0]["x0"] for ln, _ in ref_lines)
         right_edges = [ln[-1]["x1"] for ln, txt in ref_lines if len(txt) > 35]
         rmargin = max(right_edges) if right_edges else 524.0
 
-        # Estimate hanging text start x0 (from wrapped lines that don't start with '[')
         wrapped_x0s = [ln[0]["x0"] for ln, txt in ref_lines if not re.match(r"^\[\d+\]", txt)]
         expected_tx0 = sorted(wrapped_x0s)[len(wrapped_x0s) // 2] if wrapped_x0s else (left_margin + 21.0)
 
@@ -230,7 +424,6 @@ def _audit_references_pages(pdf, ref_page_indices, issues):
             total_ref_lines += 1
             starts_entry = bool(re.match(r"^\[\d+\]", txt))
             if starts_entry:
-                # Find first char strictly after ']'
                 rb_idx = next((k for k, c in enumerate(ln) if c["text"] == "]"), -1)
                 after = [c for c in ln[rb_idx + 1:] if c["text"].strip()] if rb_idx >= 0 else []
                 tx0 = after[0]["x0"] if after else ln[0]["x0"]
@@ -238,13 +431,11 @@ def _audit_references_pages(pdf, ref_page_indices, issues):
                 tx0 = ln[0]["x0"]
             ref_tx0s.append(round(tx0, 1))
 
-            # Is this a non-final line of a reference entry? (next line does NOT start with '[N]')
             is_nonfinal = (idx + 1 < len(ref_lines)) and (not re.match(r"^\[\d+\]", ref_lines[idx + 1][1]))
             if is_nonfinal:
                 rgap = rmargin - ln[-1]["x1"]
                 if rgap > 14.0:
                     ref_rgaps.append((pi0 + 1, round(rgap, 1), txt[:36]))
-                # Measure max inter-word gap strictly in the body text (x0 >= expected_tx0 - 2)
                 gaps = []
                 for a, b in zip(ln, ln[1:]):
                     if a["x0"] < expected_tx0 - 2.0:
@@ -273,6 +464,43 @@ def _audit_references_pages(pdf, ref_page_indices, issues):
                 print(f"    [WARN ref_widegaps] P{it[0]} max_gap={it[1]}pt | {it[2]!r}")
 
 
+def _detect_excluded_block_bboxes(page, h):
+    """Detect bounding boxes of three-line tables (full-width horizontal rule triplets) and shaded code/placeholder boxes."""
+    bboxes = []
+    # 1) Shaded boxes (code blocks / placeholder frames / callouts)
+    for rc in page.rects:
+        if rc["top"] < h - 65 and (rc["x1"] - rc["x0"]) > 250 and (rc["bottom"] - rc["top"]) > 12:
+            bboxes.append((rc["x0"] - 2, rc["top"] - 2, rc["x1"] + 2, rc["bottom"] + 2))
+
+    # 2) Academic three-line tables (2 or 3 full-width horizontal rules stacked without vertical borders)
+    hlines = []
+    for ln in page.lines:
+        if ln["top"] < h - 65 and abs(ln["bottom"] - ln["top"]) < 3.0 and (ln["x1"] - ln["x0"]) > 250:
+            hlines.append((round(ln["top"], 1), ln["x0"], ln["x1"]))
+    for rc in page.rects:
+        if rc["top"] < h - 65 and abs(rc["bottom"] - rc["top"]) < 3.0 and (rc["x1"] - rc["x0"]) > 250:
+            hlines.append((round(rc["top"], 1), rc["x0"], rc["x1"]))
+    # Deduplicate rules within 2pt vertically
+    hlines.sort(key=lambda t: t[0])
+    dedup = []
+    for y, x0, x1 in hlines:
+        if not dedup or abs(y - dedup[-1][0]) > 2.5:
+            dedup.append((y, x0, x1))
+    # Group consecutive horizontal rules (typical three-line table: top, header-mid ~15-60pt below, bottom rule below)
+    idx = 0
+    while idx + 1 < len(dedup):
+        y0, x0, x1 = dedup[idx]
+        y1, _, _ = dedup[idx + 1]
+        if 10.0 <= (y1 - y0) <= 85.0 and idx + 2 < len(dedup):
+            y2, _, _ = dedup[idx + 2]
+            if (y2 - y1) <= 650.0:
+                bboxes.append((min(x0, dedup[idx + 2][1]) - 4, y0 - 2, max(x1, dedup[idx + 2][2]) + 4, y2 + 2))
+                idx += 3
+                continue
+        idx += 1
+    return bboxes
+
+
 def audit_pdf_layout(
     pdf_path,
     min_pages=None,
@@ -280,17 +508,34 @@ def audit_pdf_layout(
     check_p2_blank=False,
     body_start_page=3,
     bottom_margin_pt=72.0,
+    left_margin_pt=85.0,
+    max_body_dy=27.3,
+    widegap_threshold=6.5,
     max_bottom_gap=None,
     report_gaps=False,
     check_refs=True,
+    check_metadata=False,
+    forbid_year=None,
 ):
     import pdfplumber
 
-    print(f"=== [3/3] PDF Coordinate Layout Audit: {os.path.basename(pdf_path)} ===")
+    print(f"=== [3/3] PDF Coordinate & Glyph Audit: {os.path.basename(pdf_path)} ===")
     issues = []
+
+    if check_metadata or forbid_year:
+        pmeta, pwarns = _audit_pdf_metadata(pdf_path, forbid_year=forbid_year)
+        if pmeta is not None:
+            print(
+                f"  PDF Metadata: Author={pmeta['author']!r} | Creator={pmeta['creator']!r} | "
+                f"CreationDate={pmeta['creation_date']!r} | ModDate={pmeta['mod_date']!r} | XMP={pmeta['has_xmp']}"
+            )
+            for pw in pwarns:
+                print(f"  [WARN pdf_metadata] {pw}")
+                issues.append(pw)
+
     with pdfplumber.open(pdf_path) as pdf:
         n_pages = len(pdf.pages)
-        print(f"  Total pages: {n_pages}")
+        print(f"  Total pages: {n_pages} (line_dy_ceiling={max_body_dy:.1f}pt, widegap_thresh={widegap_threshold:.1f}pt)")
         if min_pages is not None and n_pages < min_pages:
             issues.append(f"Page count {n_pages} < min_pages {min_pages}")
         if max_pages is not None and n_pages > max_pages:
@@ -314,17 +559,49 @@ def audit_pdf_layout(
 
         body_rgaps, body_widegaps, num_splits, single_splits, fig_splits, lead_spaces = [], [], [], [], [], []
         tbl_rgaps, nested_tables_info = [], []
+        broken_glyphs, smp_glyphs, cambria_chars, italic_si_units = [], [], [], []
         page_metrics = []
         ref_page_indices = []
         in_refs = False
+        wrap_x0_ceiling = left_margin_pt + 2.5
 
         for pi, page in enumerate(pdf.pages, 1):
             h = page.height
             chars = [c for c in page.chars if c["text"] not in ("\n", "\r")]
+
+            # 1) Full-page glyph & CMap integrity scan (catches WPS CambriaMath [?] missing glyphs!)
+            for c in chars:
+                t = c["text"]
+                fn = c.get("fontname", "")
+                if not t or "\ufffd" in t:
+                    broken_glyphs.append((pi, repr(t), fn, round(c["x0"], 1), round(c["top"], 1)))
+                elif ord(t[0]) > 0xFFFF:
+                    smp_glyphs.append((pi, hex(ord(t[0])), fn, round(c["x0"], 1), round(c["top"], 1)))
+                if "cambria" in fn.lower():
+                    cambria_chars.append((pi, repr(t), fn))
+
             body_chars_all = [c for c in chars if c["top"] < h - 65]
             lines_all = _group_chars_into_lines(body_chars_all, y_tol=4.0)
             first_line_txt = "".join(c["text"] for c in lines_all[0]).strip() if lines_all else ""
             last_line_txt = "".join(c["text"] for c in lines_all[-1]).strip() if lines_all else ""
+
+            # 2) Heuristic check for italicized numbers + SI units (GB/T 3102.11 violation, e.g. italic "15 s")
+            for ln in lines_all:
+                italic_buf = []
+                for c in ln:
+                    fn = c.get("fontname", "").lower()
+                    if "italic" in fn or "oblique" in fn:
+                        italic_buf.append(c["text"])
+                    else:
+                        if italic_buf:
+                            seg = "".join(italic_buf).strip()
+                            if re.fullmatch(r"\d+(?:\.\d+)?\s*(?:s|ms|us|ns|Hz|kHz|MHz|GHz|B|KB|MB|GB|GiB|MiB|Mbps|Gbps|bps|pt|cm|mm|%)", seg):
+                                italic_si_units.append((pi, seg))
+                            italic_buf = []
+                if italic_buf:
+                    seg = "".join(italic_buf).strip()
+                    if re.fullmatch(r"\d+(?:\.\d+)?\s*(?:s|ms|us|ns|Hz|kHz|MHz|GHz|B|KB|MB|GB|GiB|MiB|Mbps|Gbps|bps|pt|cm|mm|%)", seg):
+                        italic_si_units.append((pi, seg))
 
             # Track References pages automatically
             if any("".join(c["text"] for c in ln).strip() in ("参考文献", "References", "REFERENCES") for ln in lines_all[:3]):
@@ -401,12 +678,13 @@ def audit_pdf_layout(
                             if re.search(r"[\d+\-=]$", t1) and re.match(r"^\d", t2):
                                 num_splits.append((f"P{pi}-T", t1[-10:], t2[:10]))
 
-            if body_start_page <= pi <= max(body_start_page, n_pages - 1):
+            if body_start_page <= pi <= max(body_start_page, n_pages - 1) and not in_refs:
+                excl_bboxes = list(nested_bboxes) + _detect_excluded_block_bboxes(page, h)
                 bchars = [
-                    c for c in chars
+                    c for c in body_chars_all
                     if not any(
                         c["x0"] >= bx0 - 1 and c["x1"] <= bx1 + 1 and c["top"] >= btop - 1 and c["bottom"] <= bbot + 1
-                        for (bx0, btop, bx1, bbot) in nested_bboxes
+                        for (bx0, btop, bx1, bbot) in excl_bboxes
                     )
                 ]
                 blines = _group_chars_into_lines(bchars, y_tol=4.0)
@@ -418,14 +696,27 @@ def audit_pdf_layout(
                     t1 = "".join(c["text"] for c in ln)
                     t2 = "".join(c["text"] for c in nxt)
                     dy = nxt[0]["top"] - ln[0]["top"]
-                    if dy < 22.0 and nxt[0]["x0"] < 87.0 and len(t1) > 15 and not re.match(r"^(图|表)\d+-\d+", t1):
+                    # Skip headings, captions, bullet items, display equations, and paragraph-end transitions
+                    if (
+                        dy < max_body_dy
+                        and nxt[0]["x0"] < wrap_x0_ceiling
+                        and len(t1) > 15
+                        and not re.match(r"^(图|表)\d+-\d+", t1)
+                        and not re.match(r"^\d+(\.\d+)*\s", t1)
+                        and not re.match(r"^\d+(\.\d+)*\s", t2)
+                        and not re.match(r"^[•·\-]\s", t1)
+                        and not re.search(r"\(\d+-\d+\)$", t1.strip())
+                    ):
+                        # Skip if previous line ended with sentence punctuation AND right-edge gap is huge (true paragraph end with unindented next line)
                         rgap = page_rmargin - ln[-1]["x1"]
-                        if rgap > 12.0:
+                        if rgap > 12.0 and not re.search(r"[。！？：；）\)]$", t1.strip()):
                             body_rgaps.append((pi, round(rgap, 1), t1[-18:], t2[:18]))
                         if t2.startswith(" "):
                             lead_spaces.append((pi, t2[:25]))
                         if re.search(r"[\d+\-=]$", t1) and re.match(r"^\d", t2):
-                            num_splits.append((f"P{pi}", t1[-10:], t2[:10]))
+                            # Allow natural hyphenated identifiers like ESI-01 / mac-vrf-10010 when not standalone sign
+                            if not re.search(r"[A-Za-z]-$", t1):
+                                num_splits.append((f"P{pi}", t1[-10:], t2[:10]))
                         if (re.search(r"[图表]$", t1) and re.match(r"^\d+-\d+", t2)) or (
                             re.search(r"[图表]\d+$", t1) and re.match(r"^-\d+", t2)
                         ):
@@ -436,13 +727,30 @@ def audit_pdf_layout(
                             single_splits.append((pi, t1[-12:], t2[:12]))
                         for a, b in zip(ln, ln[1:]):
                             g = (a["x1"] - a["x0"]) if a["text"] == " " else (b["x0"] - a["x1"])
-                            if g > 6.5:
+                            if g > widegap_threshold:
                                 body_widegaps.append((pi, round(g, 1), a["text"], b["text"], t1[:32]))
+
+        print(
+            f"  Glyph CMap integrity (all {n_pages} pages): broken/empty={len(broken_glyphs)} | "
+            f"smp(>U+FFFF)={len(smp_glyphs)} | cambria_chars={len(cambria_chars)} | italic_si_units={len(italic_si_units)}"
+        )
+        if broken_glyphs:
+            issues.append(f"broken_or_empty_glyphs={len(broken_glyphs)}: {broken_glyphs[:4]}")
+            for bg in broken_glyphs[:8]:
+                print(f"    [FAIL broken_glyph] P{bg[0]} text={bg[1]} font={bg[2]} pos=({bg[3]},{bg[4]})")
+        if smp_glyphs:
+            issues.append(f"smp_math_glyphs(>U+FFFF)={len(smp_glyphs)}: {smp_glyphs[:4]}")
+            for sg in smp_glyphs[:6]:
+                print(f"    [WARN smp_glyph] P{sg[0]} cp={sg[1]} font={sg[2]} pos=({sg[3]},{sg[4]})")
+        if italic_si_units:
+            issues.append(f"italic_si_units(GB/T 3102.11)={len(italic_si_units)}: {italic_si_units[:4]}")
+            for iu in italic_si_units[:6]:
+                print(f"    [WARN italic_si_unit] P{iu[0]} {iu[1]!r} (numbers & SI units must be upright)")
 
         print(f"  Nested tables per page: {nested_tables_info}")
         print(
             f"  body_rgaps(>12pt)={len(body_rgaps)} | tbl_rgaps(>14pt)={len(tbl_rgaps)} | "
-            f"widegaps(>6.5pt)={len(body_widegaps)} | lead_spaces={len(lead_spaces)}"
+            f"widegaps(>{widegap_threshold:.1f}pt)={len(body_widegaps)} | lead_spaces={len(lead_spaces)}"
         )
         print(
             f"  num_splits={len(num_splits)} | fig_splits={len(fig_splits)} | single_letter_splits={len(single_splits)}"
@@ -511,7 +819,7 @@ def audit_pdf_layout(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Audit CJK technical .docx and exported PDF layout.")
+    ap = argparse.ArgumentParser(description="Audit CJK technical .docx and exported PDF layout, OMML glyphs, and metadata (v3).")
     ap.add_argument("--docx", required=True, help="Target .docx path")
     ap.add_argument("--pdf", help="Existing exported PDF path")
     ap.add_argument("--export-pdf", action="store_true", help="Export temporary PDF via Word COM")
@@ -519,13 +827,24 @@ def main():
     ap.add_argument("--max-pages", type=int, default=None)
     ap.add_argument("--check-p2-blank", action="store_true")
     ap.add_argument("--body-start-page", type=int, default=3)
+    ap.add_argument("--max-body-dy", type=float, default=None, help="Override consecutive body line dy ceiling in pt (default: auto from docGrid linePitch)")
+    ap.add_argument("--widegap-threshold", type=float, default=7.5, help="Flag inter-word gaps wider than N pt in body prose (default: 7.5)")
     ap.add_argument("--max-bottom-gap", type=float, default=None, help="Fail if any continuous body page has bottom gap > N pt (e.g. 36)")
     ap.add_argument("--report-gaps", action="store_true", help="Print per-page bottom gap table for all body pages")
     ap.add_argument("--no-check-refs", action="store_true", help="Skip References page coordinate audit")
+    ap.add_argument("--strict-omml", action="store_true", help="Fail if OMML uses WPS-unsafe math-italic without <m:nor/>")
+    ap.add_argument("--check-metadata", action="store_true", help="Audit DOCX core/app/custom.xml and PDF metadata for WPS fingerprints")
+    ap.add_argument("--forbid-year", type=int, default=None, help="Fail if DOCX/PDF metadata or ZIP timestamps contain this year (e.g. 2026)")
     ap.add_argument("--validator", default=DEFAULT_VALIDATOR, help="Optional path to OOXML validate.py")
     args = ap.parse_args()
 
-    all_issues, meta = audit_docx_xml(args.docx, validator_path=args.validator)
+    all_issues, meta = audit_docx_xml(
+        args.docx,
+        validator_path=args.validator,
+        check_metadata=args.check_metadata,
+        forbid_year=args.forbid_year,
+        strict_omml=args.strict_omml,
+    )
 
     tmp_pdf = None
     pdf_path = args.pdf
@@ -544,9 +863,14 @@ def main():
                     check_p2_blank=args.check_p2_blank,
                     body_start_page=args.body_start_page,
                     bottom_margin_pt=meta["bottom_margin_pt"],
+                    left_margin_pt=meta["left_margin_pt"],
+                    max_body_dy=args.max_body_dy if args.max_body_dy is not None else meta["recommended_max_dy"],
+                    widegap_threshold=args.widegap_threshold,
                     max_bottom_gap=args.max_bottom_gap,
                     report_gaps=args.report_gaps,
                     check_refs=not args.no_check_refs,
+                    check_metadata=args.check_metadata,
+                    forbid_year=args.forbid_year,
                 )
             )
     finally:
