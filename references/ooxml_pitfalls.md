@@ -1,6 +1,6 @@
 # 中文技术类 Word（OOXML）排版避坑与底层原理手册
 
-本手册沉淀了实验报告、课程设计与本科/研究生毕业论文实战中高频出现、仅靠常规 Word 界面操作难以定位的 **18 类底层 OOXML、OMML、字体与排版陷阱**及其零副作用原生解法。
+本手册沉淀了实验报告、课程设计与本科/研究生毕业论文实战中高频出现、仅靠常规 Word 界面操作难以定位的 **21 类底层 OOXML、OMML、字体与排版陷阱**（21 大避坑）及其零副作用原生解法。
 
 ## 目录
 1. [行尾假空白与行内拉伸巨缝的真相](#1-行尾一大截空白但按退格直接删到前面汉字的真相)
@@ -21,6 +21,9 @@
 16. [数字与 SI 单位误斜体、纯实测数值滥用等宽字体及英文作者误用仿宋](#16-数字与-si-单位误斜体纯实测数值滥用等宽字体及英文作者误用仿宋)
 17. [长 URN/命名空间列表大河、表格单字孤行与短代码块跨页残段治理](#17-长-urn命名空间列表大河表格单字孤行与短代码块跨页残段治理)
 18. [DOCX/PDF 元数据、WPS 追踪指纹（`custom.xml`）与学术时间线一致性净化](#18-docxpdf-元数据wps-追踪指纹customxml与学术时间线一致性净化)
+19. [Microsoft Edge（Adobe Acrobat 引擎）客户端自动超链接误识别与内网明文 `http://` 死链治理](#19-microsoft-edgeadobe-acrobat-引擎客户端自动超链接误识别与内网明文-http-死链治理)
+20. [CJK 两端对齐“均匀拉散行”绕过单缝 `widegap` 与同页双代码块误屏蔽正文盲区](#20-cjk-两端对齐均匀拉散行绕过单缝-widegap-与同页双代码块误屏蔽正文盲区)
+21. [二元运算符不对称去空格、跨行数字-单位断开、行首斜杠与段末/表格单字孤行治理](#21-二元运算符不对称去空格跨行数字-单位断开行首斜杠与段末表格单字孤行治理)
 
 ---
 
@@ -227,3 +230,46 @@
 - **一键净化方案**：
   - 使用 `fix_docx_cjk.py --sanitize-metadata --author "<作者>" --title "<题目>" --created <ISO> --modified <ISO> --zip-date "<YYYY-MM-DD HH:MM:SS>"` 自动重写 `core.xml`/`app.xml`、安全删除 `docProps/custom.xml` 并联动剔除 `[Content_Types].xml` 与 `_rels/.rels` 中的残留引用（确保严格 XSD `validate.py` 通过），同时在内存中通过 `BytesIO` 一次落盘规避 Windows Defender 瞬时文件锁；
   - 导出 PDF 后可用 `pypdf` 覆写 `/Author`、`/Creator`、`/CreationDate`、`/ModDate` 并移除 XMP 残留，再用 `audit_docx_layout.py --check-metadata --forbid-year <YYYY>` 做交付前终检。
+
+---
+
+## 19. Microsoft Edge（Adobe Acrobat 引擎）客户端自动超链接误识别与内网明文 `http://` 死链治理
+
+- **现象**：用 Microsoft Edge 打开本地导出的论文 PDF 时，正文中的脚本文件名（如 `init-hosts.sh`、`telemetry_self_heal.py`）、镜像名（`quay.io/...`、`ghcr.io/...`）或命名空间（`urn:nokia.com:...`）在鼠标悬停时突然变成可点击超链接，点击后跳转到 `file:///.../init-hosts.sh` 并报错 `ERR_FILE_NOT_FOUND`。
+- **取证真相（客户端启发式而非 DOCX/PDF 缺陷）**：
+  1. 核查 DOCX `word/*.xml` 与 `**/*.rels` 为 0 个 `<w:hyperlink>` 与 0 个外部关系，PDF 全页 `/Annots` 仅在目录页存在内部 `/Dest` 跳转，正文为 100% 纯字形 `Tj`/`TD`；
+  2. 真正原因在于 **Microsoft Edge 内置 PDF 查看器采用 Adobe Acrobat 引擎**，其客户端启发式功能 *"Create links from URLs"* 会在渲染时动态扫描文本层并匹配无协议头的 `<label>.<IANA-TLD>`（如 `.sh`=圣赫勒拿 ccTLD、`.py`=巴拉圭 ccTLD、`.io`、`.com`）；在本地 `file:///` 源下被解析为相对文件路径从而触发 `ERR_FILE_NOT_FOUND`（而 Chrome PDFium `CPDF_LinkExtract` 严格要求 `http://`/`https://`/`www.` 前缀，不会误链）。
+- **7 种 PDF/DOCX 规避方案实测边界（切勿走弯路）**：
+  - **无效方案**：DOCX 拆分 `<w:r>` run、对 `.` 设置 `<w:spacing>`（`0.1–1.0 pt`）、PDF 拆分 `TJ`/`TD` 或 `BT ... ET` 文本对象——渲染器仍按字形坐标重构连续文本 `init-hosts.sh`，全部无效；
+  - **高危反模式（严禁使用）**：
+    - 矢量圆点 + `/Span <</ActualText (.)>>`：导致 `pdfplumber`/`pypdf` 提取丢失 `.` 变成 `init-hosts sh`，且 Acrobat 仍解析 `/ActualText`；
+    - 覆盖无 `/A` 无 `/Dest` 的空 `/Subtype /Link` 注释：直接违反 ISO 32000 / PDF/UA 规范并可能留下悬停小手图标；
+    - 插入 `\u200b`（ZWSP）或形似点 `․`（`U+2024`）：前者在 Word/WPS 导 PDF 时渲染为可见伪空格，后者破坏 `Ctrl+F` 搜索与终端命令复制。
+- **正确治理策略（`audit_docx_layout.py --check-links`）**：
+  1. **必须清理的真缺陷（FAIL `dead_private_urls`）**：正文里凡带有显式 `http://` 或 `https://` 协议头且指向内网/回环地址（`10.x`、`127.x`、`192.168.x`、`172.16–31.x`、`localhost`）的 URL（如 `http://172.20.20.42:9090`），会被**所有** PDF 阅读器（Chrome/Edge/Acrobat/WPS/Preview）自动转为必然打不开的死链——应去掉协议头改写为 `172.20.20.42:9090`；
+  2. **合法技术标识符保持纯净 ASCII**：对非参考文献页中的 `.sh`/`.py`/`.io`/`.com` 等 IANA TLD 文件名/镜像/URN，`--check-links` 仅输出 **`[INFO edge_autolink]`** 提示说明阅读器行为，不作报错，更严禁破坏原文 ASCII 编码；同时核查 PDF `/Annots` 拦截任何违规空 `/Link` 注释。
+
+---
+
+## 20. CJK 两端对齐“均匀拉散行”绕过单缝 `widegap` 与同页双代码块误屏蔽正文盲区
+
+- **盲区一：CJK 均匀拉散行（`avg_cjk_gap ≥ 2.2 pt`）完美逃过单缝 `widegap > 7.5 pt` 检测**
+  - **现象**：行尾紧跟较长不可断英文/IP/MAC/时间戳/函数名（如 `（10.10.20.13，VLAN 20）`、`gNMIclient`、`vxlan1.50001。`、`trigger_remediation()`）被踢到下一行后，Word 两端对齐把 40–85 pt 的余量**均匀平摊到每一个相邻汉字之间**，单个字距只有 `2.2–4.0 pt`（未触及 `7.5 pt` 阈值），但在页面上整行汉字肉眼松散刺眼，甚至引发连续 3 行多米诺骨牌式拉散。
+  - **解法**：`audit_docx_layout.py` v3.1.0 新增 **`--max-cjk-stretch`**（默认 `2.2 pt`），对所有非段末正文行（含跨页延续的页底末行）中 `>= 4` 对相邻汉字计算 `avg_cjk = mean(b["x0"] - a["x1"])`，超标直接作为 FAIL 项报出触发下一行折行的罪魁 token；修复时只需精简/微调当前行 2–4 个冗余字把长 token 拉回或提前自然换行即可，不改变全稿总页数。
+- **盲区二：同页双代码块触发 `_detect_excluded_block_bboxes()` 误合并为假“三线表”**
+  - **现象**：若同一页出现 2 个带底纹和上下细线的代码块（例如页顶 3 行续接代码块 + 页中 1 行单行代码块），旧版 `_detect_excluded_block_bboxes()` 收集全部 `width > 250 pt` 的水平细线后，会把代码块 1 的顶线、底线与代码块 2 的顶线误拼成一张高达 `400+ pt` 的假“三线表”包围盒，导致两段代码块之间的**全部正文段落被审计脚本静默屏蔽**！
+  - **解法**：v3.1.0 在收集三线表横线前，先剔除所有落在 Step 1 阴影块顶/底边缘 `±3 pt` 内的边框线，并严格要求三线表三道横线的左右起止坐标一致（`abs(x0_0 - x0_2) < 6` 且 `abs(x1_0 - x1_2) < 6`）且中间不含章节大标题，彻底根除同页多代码块屏蔽正文的盲区。
+
+---
+
+## 21. 二元运算符不对称去空格、跨行数字-单位断开、行首斜杠与段末/表格单字孤行治理
+
+1. **二元运算符不对称去空格（`主机+ 3 个`、`容器+ gNMIc`、`模板渲染+ Python`）**
+   - **根因**：旧版 `clean_prose_text()` 的正则 `([\u4e00-\u9fff])[ ]+([A-Za-z0-9_.\'\[+\-≥≤×/])` 一刀切删掉了汉字与 `+` 之间的空格，却保留了 `+` 与后续数字/英文之间的空格，形成视觉刺眼的左紧右松（`主机+ 3`、`模板渲染+ Python`）。
+   - **解法**：`fix_docx_cjk.py` v3.1.0 改用正向前瞻 `[+\-≥≤×/<>~](?=[A-Za-z0-9_.])`：仅当一元符号/路径前缀紧贴字母/数字/点号（如 `+30`、`-1`、`/interface`、`~0.5`）时收紧左侧空格；凡两侧带空格的二元运算符（`主机 + 3 个`、`容器 + gNMIc`、`通常 > 18 GB`）严格保留对称空格。
+2. **跨行数字-单位断开（`unit_splits`，如摘要 `0.393~0.492 / ms`、表格 `WSL2 10 / GB）`）**
+   - 科技论文规范要求数值与其物理单位严禁跨行拆开。`audit_docx_layout.py` v3.1.0 已覆盖**摘要、正文与三线表/网格表全部单元格**（通过垂直空白栅格自动识别三线表列界），拦截行尾 `\d$` 紧接次行行首 SI/存储/速率单位（`ms|s|GB|GiB|MiB|MB|KB|Mbps|Gbps|bps|Hz|kHz|MHz|GHz|B|字节|比特|×`）的断行；修复时微调摘要 1–2 字或适度加宽对应表格列宽。
+3. **行首斜杠折行（`leading_slash_wraps`，如 `/企微机器人`、`/出向流量`）**
+   - Word 在 `中文A/中文B` 之间允许把 `/` 踢到下一行行首，既破坏可读性也不够正式；在正式学术文本中改为“钉钉或企微”“出入向”即可同时消除行首斜杠与连带孤行。
+4. **段末与三线表单元格 1 字孤行（`[HINT orphan]` / `--strict-orphans`）**
+   - 如段末孤留 `案：`、`变。`、`留；`、`目）。`，或三线表窄列尾行孤留 `算）`、`载）`、`由`、`本`、`测`。`audit_docx_layout.py` v3.1.0 默认输出 `[HINT orphan]` 供审校微调列宽或删改 1–2 字，交付高标准终稿时可附加 `--strict-orphans` 将其升级为强制门禁。

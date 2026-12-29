@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""通用中文/中英混排 DOCX 一键排版、OMML 兼容与 OOXML 规范修复脚本（v3）。
+"""通用中文/中英混排 DOCX 一键排版、OMML 兼容与 OOXML 规范修复脚本（v3.1.0）。
 
 功能：
 1. 对符合条件的长正文与表格说明单元格写入原生 OOXML 中文排版属性：
@@ -138,7 +138,13 @@ def clean_prose_text(text):
         rest = text[len(prefix):]
 
     s = re.sub(r"[ \t]{2,}", " ", rest)
-    s = re.sub(r"([\u4e00-\u9fff])[ ]+([A-Za-z0-9_\.\'\[\+\-≥≤×/])", r"\1\2", s)
+    # Strip space between CJK and ASCII/alnum/unary signs glued to a token (e.g. +30, -1, /interface),
+    # while preserving symmetric spacing around binary operators flanked by spaces (e.g. 主机 + 3 个, 通常 > 18 GB).
+    s = re.sub(
+        r"([\u4e00-\u9fff])[ ]+(?:([A-Za-z0-9_\.\'\[])|([+\-≥≤×/<>~](?=[A-Za-z0-9_.])))",
+        lambda m: m.group(1) + (m.group(2) or m.group(3)),
+        s,
+    )
     s = re.sub(r"([A-Za-z0-9_\)\]\'\"%])[ ]+([\u4e00-\u9fff])", r"\1\2", s)
     s = re.sub(r"([①②③④⑤⑥⑦⑧⑨⑩])[ ]+", r"\1", s)
     s = re.sub(r"[ ]+([，。；：！？、）])", r"\1", s)
@@ -626,7 +632,7 @@ def _parse_zip_date(date_str):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Fix CJK/Latin line-wrap spacing, OMML WPS glyphs, References, metadata, and OOXML compliance (v3).")
+    ap = argparse.ArgumentParser(description="Fix CJK/Latin line-wrap spacing, OMML WPS glyphs, References, metadata, and OOXML compliance (v3.1.0).")
     ap.add_argument("--input", "-i", required=True, help="Input .docx path")
     ap.add_argument("--output", "-o", help="Output .docx path (required unless --in-place)")
     ap.add_argument("--in-place", action="store_true", help="Overwrite input file in place")

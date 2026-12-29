@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""通用中文技术类 DOCX + PDF 坐标级排版体检脚本（v3）。
+"""通用中文技术类 DOCX + PDF 坐标级排版体检脚本（v3.1.0）。
 
 检查维度：
 1. DOCX XML 静态体检：
@@ -8,20 +8,22 @@
    - OMML 公式合规与跨套件安全扫描：检测 WPS 易触发 [?] 缺字的 Cambria Math 数学斜体 (<m:sty m:val="i"/> / 默认斜体)
      及 WPS COM 保存时在 <m:nor/> 下违规注入的 <m:sty>/<m:scr>/<m:lit>
    - 文档元数据与隐私指纹体检（--check-metadata / --forbid-year）：核查 core.xml、app.xml 与 custom.xml WPS 追踪字段
+   - 链接与外链关系体检（--check-links）：核查 DOCX <w:hyperlink> 与 *.rels 外链关系
 2. 联动 docx 技能 validate.py 执行严格 OOXML XSD 校验（缺失时自动退回内置 CT_PPr/CT_Style/CT_Shd 顺序检查）；
 3. PDF 坐标级与字形级全维度体检（通过 Word COM 只读导出或读取已有 PDF）：
    - 全页字形与 ToUnicode CMap 体检：捕获任何空字符 ''、替换符 U+FFFD、SMP 扩展区数学码位 (>U+FFFF) 与可疑 CambriaMath 子集
    - 科技排版单位误斜体启发式预警（如 15 s、30 ms 等数字+SI单位误用斜体，违背 GB/T 3102.11）
    - 总页数区间检查、第 2 页空白检查（可选）、封面水平下划线右端对齐度 (x1)
-   - 嵌套表格跨页截断检测、单元格行尾假空白与数字撕裂检测
-   - 动态适配 docGrid 1.5× 行距（消除旧版固定 dy<22pt 漏检 73% 正文行的盲区）：扫描行尾假空白、行内拉伸巨缝、数字/图表号跨行撕裂与单字母孤儿断行
+   - 嵌套表格跨页截断检测、三线表列栅格微排版扫描（消除同页多代码块误合为假三线表屏蔽正文的盲区）
+   - 动态适配 docGrid 1.5× 行距：扫描行尾假空白、行内拉伸巨缝、CJK 均匀拉散行（--max-cjk-stretch）、数字/单位/图表号跨行撕裂、行首斜杠折行与单字孤行（--strict-orphans）
    - 正文逐页页底留白扫描（自动识别下一页起始的 [IMG]/[TBL]/标题诱因，支持 --max-bottom-gap 阈值校验）
    - 参考文献页全量坐标体检（悬挂左对齐 tx0 偏差、非末行右端参差、行内拉伸巨缝）
+   - 链接与 Edge 自动超链接风险体检（--check-links）：审计 PDF /Annots、拦截私网/回环明文 http(s):// 死链并提示 IANA TLD 文件名/URN 风险
    - 可选 PDF 元数据与 XMP 审计（需 pypdf）
 
 用法示例：
   python audit_docx_layout.py --docx thesis.docx --export-pdf --body-start-page 6 --report-gaps --max-bottom-gap 36
-  python audit_docx_layout.py --docx thesis.docx --pdf thesis.pdf --body-start-page 6 --max-bottom-gap 36 --widegap-threshold 7.5 --check-metadata
+  python audit_docx_layout.py --docx thesis.docx --pdf thesis.pdf --body-start-page 6 --max-bottom-gap 36 --max-cjk-stretch 2.2 --check-links --check-metadata
 """
 import argparse
 import os
@@ -34,11 +36,26 @@ import xml.etree.ElementTree as ET
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+R_OFF = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 DC = "{http://purl.org/dc/elements/1.1/}"
 CP = "{http://schemas.openxmlformats.org/package/2006/metadata/core-properties}"
 DCTERMS = "{http://purl.org/dc/terms/}"
 DEFAULT_VALIDATOR = os.path.join(
     os.path.expanduser("~"), ".gemini", "config", "skills", "docx", "scripts", "office", "validate.py"
+)
+
+UNIT_SPLIT_RE = re.compile(
+    r"^(?:ms|s|GB|GiB|MiB|MB|KB|Mbps|Gbps|bps|Hz|kHz|MHz|GHz|B|字节|比特|×)(?:[，。；：、）\)\s]|$)"
+)
+PRIVATE_URL_RE = re.compile(
+    r"https?://(?:10\.\d+\.\d+\.\d+|127\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|localhost)(?::\d+)?(?:/[^\s）\)\],，。；：]*)?",
+    re.IGNORECASE,
+)
+ANY_URL_RE = re.compile(r"https?://[^\s）\)\],，。；：]+", re.IGNORECASE)
+IANA_TLD_COLLISION_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_-]+\.(?:sh|py|io|com|ai|md|go|rs|zip|mov|cc|me|co|to|tv))(?![A-Za-z0-9_])",
+    re.IGNORECASE,
 )
 
 
@@ -213,7 +230,58 @@ def _audit_docx_metadata(z, forbid_year=None):
     return info, meta_warns
 
 
-def audit_docx_xml(docx_path, validator_path=DEFAULT_VALIDATOR, check_metadata=False, forbid_year=None, strict_omml=False):
+def _audit_docx_links(z):
+    """Audit <w:hyperlink> elements across word/*.xml and external relationships in *.rels."""
+    hyperlinks_total = 0
+    hyperlinks_external = 0
+    hyperlinks_anchor = 0
+    external_rels = []
+    dead_private_rels = []
+
+    for name in z.namelist():
+        if name.startswith("word/") and name.endswith(".xml"):
+            try:
+                xroot = ET.fromstring(z.read(name))
+            except ET.ParseError:
+                continue
+            for hl in xroot.iter(W + "hyperlink"):
+                hyperlinks_total += 1
+                if hl.get(R_OFF + "id"):
+                    hyperlinks_external += 1
+                elif hl.get(W + "anchor"):
+                    hyperlinks_anchor += 1
+        elif name.endswith(".rels"):
+            try:
+                rroot = ET.fromstring(z.read(name))
+            except ET.ParseError:
+                continue
+            for rel in rroot.iter(REL_NS + "Relationship"):
+                tmode = (rel.get("TargetMode") or "").lower()
+                rtype = (rel.get("Type") or "").lower()
+                target = (rel.get("Target") or "").strip()
+                if tmode == "external" or "hyperlink" in rtype:
+                    external_rels.append((name, target))
+                    if PRIVATE_URL_RE.search(target):
+                        dead_private_rels.append((name, target))
+
+    return {
+        "hyperlinks_total": hyperlinks_total,
+        "hyperlinks_external": hyperlinks_external,
+        "hyperlinks_anchor": hyperlinks_anchor,
+        "external_rels": external_rels,
+        "dead_private_rels": dead_private_rels,
+    }
+
+
+def audit_docx_xml(
+    docx_path,
+    validator_path=DEFAULT_VALIDATOR,
+    check_metadata=False,
+    forbid_year=None,
+    strict_omml=False,
+    check_links=False,
+    has_pdf=True,
+):
     print(f"=== [1/3] DOCX XML Audit: {os.path.basename(docx_path)} ===")
     issues = []
     with zipfile.ZipFile(docx_path) as z:
@@ -221,6 +289,7 @@ def audit_docx_xml(docx_path, validator_path=DEFAULT_VALIDATOR, check_metadata=F
         doc_xml = z.read("word/document.xml")
         settings_xml = z.read("word/settings.xml") if "word/settings.xml" in z.namelist() else None
         meta_info, meta_warns = _audit_docx_metadata(z, forbid_year=forbid_year)
+        link_info = _audit_docx_links(z) if check_links else None
     if dir_entries:
         issues.append(f"ZIP contains {len(dir_entries)} directory entries")
 
@@ -285,6 +354,46 @@ def audit_docx_xml(docx_path, validator_path=DEFAULT_VALIDATOR, check_metadata=F
         for mw in meta_warns:
             print(f"  [WARN metadata] {mw}")
             issues.append(mw)
+
+    if check_links and link_info is not None:
+        print(
+            f"  DOCX Links: w:hyperlink={link_info['hyperlinks_total']} "
+            f"(external={link_info['hyperlinks_external']}, anchor={link_info['hyperlinks_anchor']}) | "
+            f"external_rels={len(link_info['external_rels'])}"
+        )
+        if link_info["dead_private_rels"]:
+            issues.append(f"dead_private_urls(docx_rels)={len(link_info['dead_private_rels'])}: {link_info['dead_private_rels'][:3]}")
+            for rname, tgt in link_info["dead_private_rels"][:5]:
+                print(f"    [FAIL dead_private_urls] {rname} -> {tgt!r}")
+        if not has_pdf:
+            # Fallback text scan when no PDF is supplied
+            priv_docx = []
+            tld_docx = []
+            in_refs_docx = False
+            for idx_p, pt in enumerate(all_paras, 1):
+                st = pt.strip()
+                if st in ("参考文献", "References", "REFERENCES"):
+                    in_refs_docx = True
+                elif in_refs_docx and st in ("致谢", "致 谢", "附录", "Acknowledgments"):
+                    in_refs_docx = False
+                for m in PRIVATE_URL_RE.finditer(st):
+                    priv_docx.append((f"para#{idx_p}", m.group(0)))
+                if not in_refs_docx:
+                    masked = ANY_URL_RE.sub(" ", st)
+                    for m in IANA_TLD_COLLISION_RE.finditer(masked):
+                        tld_docx.append((f"para#{idx_p}", m.group(1)))
+            if priv_docx:
+                issues.append(f"dead_private_urls={len(priv_docx)}: {priv_docx[:3]}")
+                for it in priv_docx[:5]:
+                    print(f"    [FAIL dead_private_urls] {it[0]}: {it[1]!r} (explicit private/loopback URL — remove http(s):// scheme)")
+            if tld_docx:
+                uniq_toks = sorted({tok for _, tok in tld_docx})
+                print(
+                    f"  [INFO edge_autolink] {len(tld_docx)} plain-text IANA-TLD token(s) outside References "
+                    f"(e.g. {uniq_toks[:8]}). Note: Microsoft Edge's Adobe Acrobat PDF viewer heuristically "
+                    f"auto-links bare .sh/.py/.io/.com tokens client-side; this is a viewer behavior, NOT a "
+                    f"DOCX/PDF defect — keep plain ASCII intact and NEVER insert \\u200b or empty /Link hacks."
+                )
 
     if meta["csc_val"] == "compressPunctuation" and has_urls:
         print("  [HINT] settings.xml uses compressPunctuation with URLs; switch to doNotCompress if hyphenated URLs kick to next line.")
@@ -464,41 +573,233 @@ def _audit_references_pages(pdf, ref_page_indices, issues):
                 print(f"    [WARN ref_widegaps] P{it[0]} max_gap={it[1]}pt | {it[2]!r}")
 
 
-def _detect_excluded_block_bboxes(page, h):
-    """Detect bounding boxes of three-line tables (full-width horizontal rule triplets) and shaded code/placeholder boxes."""
+def _is_monospace_font(fontname):
+    fn = (fontname or "").lower()
+    return any(m in fn for m in ("consolas", "courier", "mono", "menlo", "fira", "sourcecode"))
+
+
+def _has_heading_in_span(page, y_top, y_bot):
+    """Return True if a clear section heading (large font or numbered outline heading) sits inside (y_top, y_bot)."""
+    span_chars = [
+        c for c in page.chars
+        if c["text"] not in ("\n", "\r") and (y_top + 2.0) <= c["top"] <= (y_bot - 2.0)
+    ]
+    if not span_chars:
+        return False
+    for ln in _group_chars_into_lines(span_chars, y_tol=4.0):
+        txt = "".join(c["text"] for c in ln).strip()
+        sizes = [c.get("size", 0.0) for c in ln if c["text"].strip()]
+        max_sz = max(sizes) if sizes else 0.0
+        if max_sz >= 13.0 and (
+            re.match(r"^\d+(?:\.\d+)*\s+\S", txt) or re.match(r"^第[一二三四五六七八九十\d]+[章节]", txt)
+        ):
+            return True
+    return False
+
+
+def _detect_excluded_blocks(page, h):
+    """Detect bounding boxes of shaded code/callout boxes and genuine academic three-line tables.
+
+    Returns (bboxes, three_line_tables), where each three_line_table is (x0, y0, y1, x1, y2).
+    """
     bboxes = []
+    shaded_edges = []
     # 1) Shaded boxes (code blocks / placeholder frames / callouts)
     for rc in page.rects:
         if rc["top"] < h - 65 and (rc["x1"] - rc["x0"]) > 250 and (rc["bottom"] - rc["top"]) > 12:
             bboxes.append((rc["x0"] - 2, rc["top"] - 2, rc["x1"] + 2, rc["bottom"] + 2))
+            shaded_edges.append((rc["top"], rc["bottom"]))
 
-    # 2) Academic three-line tables (2 or 3 full-width horizontal rules stacked without vertical borders)
+    # 2) Academic three-line tables (3 full-width horizontal rules of matching span, excluding shaded-box borders)
     hlines = []
     for ln in page.lines:
         if ln["top"] < h - 65 and abs(ln["bottom"] - ln["top"]) < 3.0 and (ln["x1"] - ln["x0"]) > 250:
-            hlines.append((round(ln["top"], 1), ln["x0"], ln["x1"]))
+            y = round(ln["top"], 1)
+            if not any(abs(y - st) <= 3.0 or abs(y - sb) <= 3.0 for st, sb in shaded_edges):
+                hlines.append((y, ln["x0"], ln["x1"]))
     for rc in page.rects:
         if rc["top"] < h - 65 and abs(rc["bottom"] - rc["top"]) < 3.0 and (rc["x1"] - rc["x0"]) > 250:
-            hlines.append((round(rc["top"], 1), rc["x0"], rc["x1"]))
-    # Deduplicate rules within 2pt vertically
+            y = round(rc["top"], 1)
+            if not any(abs(y - st) <= 3.0 or abs(y - sb) <= 3.0 for st, sb in shaded_edges):
+                hlines.append((y, rc["x0"], rc["x1"]))
+
+    # Deduplicate rules within 2.5pt vertically
     hlines.sort(key=lambda t: t[0])
     dedup = []
     for y, x0, x1 in hlines:
         if not dedup or abs(y - dedup[-1][0]) > 2.5:
             dedup.append((y, x0, x1))
-    # Group consecutive horizontal rules (typical three-line table: top, header-mid ~15-60pt below, bottom rule below)
+
+    # Group consecutive horizontal rules into three-line tables with matching horizontal span
+    three_line_tables = []
     idx = 0
-    while idx + 1 < len(dedup):
-        y0, x0, x1 = dedup[idx]
-        y1, _, _ = dedup[idx + 1]
-        if 10.0 <= (y1 - y0) <= 85.0 and idx + 2 < len(dedup):
-            y2, _, _ = dedup[idx + 2]
-            if (y2 - y1) <= 650.0:
-                bboxes.append((min(x0, dedup[idx + 2][1]) - 4, y0 - 2, max(x1, dedup[idx + 2][2]) + 4, y2 + 2))
-                idx += 3
-                continue
+    while idx + 2 < len(dedup):
+        y0, x0_0, x1_0 = dedup[idx]
+        y1, x0_1, x1_1 = dedup[idx + 1]
+        y2, x0_2, x1_2 = dedup[idx + 2]
+        if (
+            10.0 <= (y1 - y0) <= 85.0
+            and (y2 - y1) <= 650.0
+            and abs(x0_0 - x0_2) < 6.0
+            and abs(x1_0 - x1_2) < 6.0
+            and abs(x0_0 - x0_1) < 6.0
+            and abs(x1_0 - x1_1) < 6.0
+            and not _has_heading_in_span(page, y1, y2)
+        ):
+            tx0, tx1 = min(x0_0, x0_2), max(x1_0, x1_2)
+            bboxes.append((tx0 - 4, y0 - 2, tx1 + 4, y2 + 2))
+            three_line_tables.append((tx0, y0, y1, tx1, y2))
+            idx += 3
+            continue
         idx += 1
+    return bboxes, three_line_tables
+
+
+def _detect_excluded_block_bboxes(page, h):
+    """Backward-compatible wrapper returning only excluded bounding boxes."""
+    bboxes, _ = _detect_excluded_blocks(page, h)
     return bboxes
+
+
+def _audit_three_line_table_cells(page, pi, tbl_tuple, unit_splits, tbl_orphans):
+    """Infer column gutters inside an academic three-line table and scan wrapped cells for unit splits & 1-char orphans."""
+    tx0, y0, y1, tx1, y2 = tbl_tuple
+    tchars = [
+        c for c in page.chars
+        if c["text"] not in ("\n", "\r", " ")
+        and tx0 - 2 <= c["x0"] and c["x1"] <= tx1 + 2
+        and y0 - 1 <= c["top"] and c["bottom"] <= y2 + 1
+    ]
+    if not tchars:
+        return
+    ix0, ix1 = int(tx0), int(tx1)
+    if ix1 <= ix0:
+        return
+    occ = [0] * (ix1 - ix0 + 2)
+    for c in tchars:
+        a = max(0, int(c["x0"]) - ix0)
+        b = min(len(occ) - 1, int(c["x1"]) - ix0)
+        for k in range(a, b + 1):
+            occ[k] += 1
+    gutters = []
+    i = 0
+    while i < len(occ):
+        if occ[i] == 0:
+            j = i
+            while j < len(occ) and occ[j] == 0:
+                j += 1
+            if (j - i) >= 4 and i > 5 and j < len(occ) - 5:
+                gutters.append(ix0 + (i + j) / 2.0)
+            i = j
+        else:
+            i += 1
+    col_bounds = [tx0 - 2.0] + gutters + [tx1 + 2.0]
+
+    bchars = [c for c in page.chars if c["text"] not in ("\n", "\r") and y1 <= c["top"] <= y2 + 1.0]
+    for ci in range(len(col_bounds) - 1):
+        cx0, cx1 = col_bounds[ci], col_bounds[ci + 1]
+        col_w = cx1 - cx0
+        if col_w <= 10.0:
+            continue
+        cchars = [c for c in bchars if c["x0"] >= cx0 and c["x1"] <= cx1]
+        clines = _group_chars_into_lines(cchars, y_tol=3.5)
+        for li in range(len(clines) - 1):
+            ln, nxt = clines[li], clines[li + 1]
+            t1 = "".join(c["text"] for c in ln).strip()
+            t2 = "".join(c["text"] for c in nxt).strip()
+            dy = nxt[0]["top"] - ln[0]["top"]
+            # Same-cell wrap heuristic: intra-cell line spacing (<=20.5pt), line 1 fills >=65% col width, matching left x0
+            if (
+                dy <= 20.5
+                and (ln[-1]["x1"] - ln[0]["x0"]) > 0.65 * col_w
+                and abs(nxt[0]["x0"] - ln[0]["x0"]) < 12.0
+            ):
+                if re.search(r"\d$", t1) and UNIT_SPLIT_RE.match(t2):
+                    unit_splits.append((f"P{pi}-T-C{ci + 1}", t1[-14:], t2[:14]))
+                next_dy = (clines[li + 2][0]["top"] - nxt[0]["top"]) if li + 2 < len(clines) else 999.0
+                if (
+                    next_dy > 20.5
+                    and re.fullmatch(r"[\u4e00-\u9fff][，。；：！？、）\)]*", t2)
+                    and not (t1 and t1[-1] in "。！？；")
+                ):
+                    tbl_orphans.append((f"P{pi}-T-C{ci + 1}", t1[-12:], t2))
+
+
+def _audit_pdf_links(pdf, ref_page_indices, issues):
+    """Audit PDF /Annots (internal /Dest vs external /URI vs malformed empty /Link), private-IP URLs, and Edge TLD risk."""
+    try:
+        from pdfminer.pdftypes import resolve1
+    except ImportError:
+        resolve1 = lambda x: x
+
+    ref_set_1idx = {p + 1 for p in ref_page_indices}
+    internal_dest_count = 0
+    internal_dest_pages = set()
+    external_uri_annots = []
+    malformed_empty_links = []
+    dead_private_urls = []
+    edge_autolink_hits = []
+
+    for pi, page in enumerate(pdf.pages, 1):
+        for annot in (page.annots or []):
+            data = annot.get("data") or {}
+            st = data.get("Subtype", "")
+            st_name = getattr(st, "name", str(st)).strip("/'\"")
+            if st_name != "Link":
+                continue
+            uri = annot.get("uri")
+            act = resolve1(data.get("A")) if "A" in data else None
+            if not uri and isinstance(act, dict) and "URI" in act:
+                raw_uri = resolve1(act["URI"])
+                uri = raw_uri.decode("utf-8", errors="ignore") if isinstance(raw_uri, (bytes, bytearray)) else str(raw_uri)
+            has_dest = "Dest" in data
+            act_s = ""
+            if isinstance(act, dict) and "S" in act:
+                s_val = resolve1(act["S"])
+                act_s = getattr(s_val, "name", str(s_val)).strip("/'\"")
+            if uri:
+                external_uri_annots.append((pi, uri))
+                if PRIVATE_URL_RE.search(uri):
+                    dead_private_urls.append((f"P{pi}-Annot", uri))
+            elif has_dest or act_s in ("GoTo", "GoToR", "Named"):
+                internal_dest_count += 1
+                internal_dest_pages.add(pi)
+            elif act is None:
+                malformed_empty_links.append((pi, round(annot.get("x0", 0), 1), round(annot.get("top", 0), 1)))
+
+        page_txt = page.extract_text(x_tolerance=1.5) or ""
+        for m in PRIVATE_URL_RE.finditer(page_txt):
+            dead_private_urls.append((f"P{pi}", m.group(0)))
+        if pi not in ref_set_1idx:
+            masked = ANY_URL_RE.sub(" ", page_txt)
+            for m in IANA_TLD_COLLISION_RE.finditer(masked):
+                edge_autolink_hits.append((pi, m.group(1)))
+
+    print(
+        f"  PDF Links (/Annots): internal_dest={internal_dest_count} (pages={sorted(internal_dest_pages)}) | "
+        f"external_uri={len(external_uri_annots)} | malformed_empty_links={len(malformed_empty_links)} | "
+        f"dead_private_urls={len(dead_private_urls)}"
+    )
+    if malformed_empty_links:
+        issues.append(f"malformed_empty_links={len(malformed_empty_links)}: {malformed_empty_links[:4]}")
+        for ml in malformed_empty_links[:6]:
+            print(f"    [FAIL malformed_empty_link] P{ml[0]} pos=({ml[1]},{ml[2]}) (empty /Link violates PDF/UA)")
+    if dead_private_urls:
+        issues.append(f"dead_private_urls={len(dead_private_urls)}: {dead_private_urls[:4]}")
+        for loc, url in dead_private_urls[:8]:
+            print(f"    [FAIL dead_private_urls] {loc}: {url!r} (explicit private/loopback URL — remove http(s):// scheme)")
+    if edge_autolink_hits:
+        pages_hit = sorted({p for p, _ in edge_autolink_hits})
+        uniq_tokens = sorted({tok for _, tok in edge_autolink_hits})
+        print(
+            f"  [INFO edge_autolink] {len(edge_autolink_hits)} plain-text IANA-TLD token(s) outside References "
+            f"across {len(pages_hit)} page(s) {pages_hit}: {uniq_tokens[:10]}"
+        )
+        print(
+            "    Note: Microsoft Edge (Adobe Acrobat PDF engine) heuristically auto-links bare .sh/.py/.io/.com "
+            "tokens client-side (e.g. init-hosts.sh -> file:/// ERR_FILE_NOT_FOUND). This is a viewer heuristic, "
+            "NOT a DOCX/PDF defect — keep plain ASCII intact and NEVER insert \\u200b, U+2024, or empty /Link hacks."
+        )
 
 
 def audit_pdf_layout(
@@ -511,11 +812,14 @@ def audit_pdf_layout(
     left_margin_pt=85.0,
     max_body_dy=27.3,
     widegap_threshold=6.5,
+    max_cjk_stretch=2.2,
     max_bottom_gap=None,
     report_gaps=False,
     check_refs=True,
     check_metadata=False,
     forbid_year=None,
+    strict_orphans=False,
+    check_links=False,
 ):
     import pdfplumber
 
@@ -535,7 +839,10 @@ def audit_pdf_layout(
 
     with pdfplumber.open(pdf_path) as pdf:
         n_pages = len(pdf.pages)
-        print(f"  Total pages: {n_pages} (line_dy_ceiling={max_body_dy:.1f}pt, widegap_thresh={widegap_threshold:.1f}pt)")
+        print(
+            f"  Total pages: {n_pages} (line_dy_ceiling={max_body_dy:.1f}pt, "
+            f"widegap_thresh={widegap_threshold:.1f}pt, max_cjk_stretch={max_cjk_stretch:.1f}pt)"
+        )
         if min_pages is not None and n_pages < min_pages:
             issues.append(f"Page count {n_pages} < min_pages {min_pages}")
         if max_pages is not None and n_pages > max_pages:
@@ -557,7 +864,9 @@ def audit_pdf_layout(
             if p2_txt:
                 issues.append(f"Page 2 is not blank: {p2_txt[:40]!r}")
 
-        body_rgaps, body_widegaps, num_splits, single_splits, fig_splits, lead_spaces = [], [], [], [], [], []
+        body_rgaps, body_widegaps, cjk_stretch, num_splits, unit_splits = [], [], [], [], []
+        single_splits, fig_splits, lead_spaces, leading_slash_wraps = [], [], [], []
+        para_orphans, tbl_orphans = [], []
         tbl_rgaps, nested_tables_info = [], []
         broken_glyphs, smp_glyphs, cambria_chars, italic_si_units = [], [], [], []
         page_metrics = []
@@ -656,10 +965,12 @@ def audit_pdf_layout(
                     ).strip()
                 nested_tables_info.append((pi, len(tb.rows), len(tb.columns), hdr0[:20]))
 
-                # Cell-level wrap checks on wide description column (last col)
+                # Cell-level wrap checks on all data cells (widegap/rgap on last col, unit/num/orphan on all cols)
                 for ri, row in enumerate(tb.rows):
+                    if ri == 0:
+                        continue
                     for ci, bbox in enumerate(row.cells):
-                        if bbox is None or ci != len(row.cells) - 1 or ri == 0:
+                        if bbox is None:
                             continue
                         x0, top, x1, bottom = bbox
                         cchars = [
@@ -670,16 +981,33 @@ def audit_pdf_layout(
                         clines = _group_chars_into_lines(cchars, y_tol=3.5)
                         for cli in range(len(clines) - 1):
                             cln, nxt = clines[cli], clines[cli + 1]
-                            t1 = "".join(c["text"] for c in cln)
-                            t2 = "".join(c["text"] for c in nxt)
-                            rgap = x1 - cln[-1]["x1"]
-                            if rgap > 14.0:
-                                tbl_rgaps.append((pi, ri, ci, round(rgap, 1), t1[-14:], t2[:14]))
+                            t1 = "".join(c["text"] for c in cln).strip()
+                            t2 = "".join(c["text"] for c in nxt).strip()
+                            if ci == len(row.cells) - 1:
+                                rgap = x1 - cln[-1]["x1"]
+                                if rgap > 14.0:
+                                    tbl_rgaps.append((pi, ri, ci, round(rgap, 1), t1[-14:], t2[:14]))
                             if re.search(r"[\d+\-=]$", t1) and re.match(r"^\d", t2):
                                 num_splits.append((f"P{pi}-T", t1[-10:], t2[:10]))
+                            if re.search(r"\d$", t1) and UNIT_SPLIT_RE.match(t2):
+                                unit_splits.append((f"P{pi}-T-R{ri}C{ci + 1}", t1[-14:], t2[:14]))
+                            if (
+                                cli + 1 == len(clines) - 1
+                                and re.fullmatch(r"[\u4e00-\u9fff][，。；：！？、）\)]*", t2)
+                                and not (t1 and t1[-1] in "。！？；")
+                            ):
+                                tbl_orphans.append((f"P{pi}-T-R{ri}C{ci + 1}", t1[-12:], t2))
 
-            if body_start_page <= pi <= max(body_start_page, n_pages - 1) and not in_refs:
-                excl_bboxes = list(nested_bboxes) + _detect_excluded_block_bboxes(page, h)
+            is_toc_page = any(
+                re.sub(r"[\s\u3000]+", "", "".join(c["text"] for c in ln).strip()) in ("目录", "CONTENTS", "Contents")
+                for ln in lines_all[:2]
+            )
+            excl_bboxes_page, three_line_tables = _detect_excluded_blocks(page, h) if pi >= 2 else ([], [])
+            for tlt in three_line_tables:
+                _audit_three_line_table_cells(page, pi, tlt, unit_splits, tbl_orphans)
+
+            if pi >= 2 and not in_refs and not is_toc_page:
+                excl_bboxes = list(nested_bboxes) + excl_bboxes_page
                 bchars = [
                     c for c in body_chars_all
                     if not any(
@@ -690,45 +1018,116 @@ def audit_pdf_layout(
                 blines = _group_chars_into_lines(bchars, y_tol=4.0)
                 right_edges = [max(c["x1"] for c in ln) for ln in blines if len(ln) > 20]
                 page_rmargin = max(right_edges) if right_edges else 515.0
+                in_body_range = body_start_page <= pi <= max(body_start_page, n_pages - 1)
 
-                for li in range(len(blines) - 1):
-                    ln, nxt = blines[li], blines[li + 1]
+                # Peek first non-empty line on next page for last-line CJK stretch reporting
+                next_page_head = ""
+                if pi < n_pages:
+                    np_page = pdf.pages[pi]
+                    np_chars = [c for c in np_page.chars if c["text"] not in ("\n", "\r") and c["top"] < np_page.height - 65]
+                    np_lines = _group_chars_into_lines(np_chars, y_tol=4.0)
+                    if np_lines:
+                        next_page_head = "".join(c["text"] for c in np_lines[0]).strip()
+
+                for li, ln in enumerate(blines):
                     t1 = "".join(c["text"] for c in ln)
-                    t2 = "".join(c["text"] for c in nxt)
-                    dy = nxt[0]["top"] - ln[0]["top"]
-                    # Skip headings, captions, bullet items, display equations, and paragraph-end transitions
-                    if (
-                        dy < max_body_dy
+                    t1_s = t1.strip()
+                    nxt = blines[li + 1] if li + 1 < len(blines) else None
+                    t2 = "".join(c["text"] for c in nxt) if nxt is not None else ""
+                    t2_s = t2.strip()
+
+                    is_regular_line = (
+                        len(t1_s) > 15
+                        and not re.match(r"^(图|表)\d+-\d+", t1_s)
+                        and not re.match(r"^\d+(\.\d+)*\s", t1_s)
+                        and not re.search(r"\(\d+-\d+\)$", t1_s)
+                    )
+                    is_same_para_wrap = (
+                        nxt is not None
+                        and (nxt[0]["top"] - ln[0]["top"]) < max_body_dy
                         and nxt[0]["x0"] < wrap_x0_ceiling
-                        and len(t1) > 15
-                        and not re.match(r"^(图|表)\d+-\d+", t1)
-                        and not re.match(r"^\d+(\.\d+)*\s", t1)
-                        and not re.match(r"^\d+(\.\d+)*\s", t2)
-                        and not re.match(r"^[•·\-]\s", t1)
-                        and not re.search(r"\(\d+-\d+\)$", t1.strip())
+                        and not re.match(r"^\d+(\.\d+)*\s", t2_s)
+                    )
+
+                    # Number-unit cross-line split check (applies to abstract + body prose)
+                    if is_regular_line and is_same_para_wrap:
+                        if re.search(r"\d$", t1_s) and UNIT_SPLIT_RE.match(t2_s):
+                            unit_splits.append((f"P{pi}", t1_s[-14:], t2_s[:14]))
+
+                    if not in_body_range:
+                        continue
+
+                    # CJK distributed letter-spacing check (including non-final last line of a page)
+                    is_nonfinal_prose = is_same_para_wrap or (
+                        nxt is None
+                        and ln[-1]["x1"] >= page_rmargin - 8.0
+                        and not re.search(r"[。！？：；]$", t1_s)
+                    )
+                    if is_regular_line and is_nonfinal_prose:
+                        cjk_gaps = [
+                            b["x0"] - a["x1"]
+                            for a, b in zip(ln, ln[1:])
+                            if "\u4e00" <= a["text"] <= "\u9fff" and "\u4e00" <= b["text"] <= "\u9fff"
+                        ]
+                        if len(cjk_gaps) >= 4:
+                            avg_cjk = sum(cjk_gaps) / len(cjk_gaps)
+                            if avg_cjk > max_cjk_stretch:
+                                nxt_preview = t2_s[:18] if nxt is not None else next_page_head[:18]
+                                cjk_stretch.append((pi, round(avg_cjk, 2), t1_s[:34], nxt_preview))
+
+                    if not (is_regular_line and is_same_para_wrap):
+                        continue
+
+                    # Leading-slash wrap check (non-code, non-path-bullet line starting with '/')
+                    if (
+                        t2_s.startswith("/")
+                        and not _is_monospace_font(nxt[0].get("fontname", ""))
+                        and not re.match(r"^[•·\-]\s*/", t1_s)
+                        and not re.match(r"^/[A-Za-z0-9_.\-\[\]=]+(?:/|\[)", t2_s)
                     ):
-                        # Skip if previous line ended with sentence punctuation AND right-edge gap is huge (true paragraph end with unindented next line)
-                        rgap = page_rmargin - ln[-1]["x1"]
-                        if rgap > 12.0 and not re.search(r"[。！？：；）\)]$", t1.strip()):
-                            body_rgaps.append((pi, round(rgap, 1), t1[-18:], t2[:18]))
-                        if t2.startswith(" "):
-                            lead_spaces.append((pi, t2[:25]))
-                        if re.search(r"[\d+\-=]$", t1) and re.match(r"^\d", t2):
-                            # Allow natural hyphenated identifiers like ESI-01 / mac-vrf-10010 when not standalone sign
-                            if not re.search(r"[A-Za-z]-$", t1):
-                                num_splits.append((f"P{pi}", t1[-10:], t2[:10]))
-                        if (re.search(r"[图表]$", t1) and re.match(r"^\d+-\d+", t2)) or (
-                            re.search(r"[图表]\d+$", t1) and re.match(r"^-\d+", t2)
+                        leading_slash_wraps.append((pi, t1_s[-14:], t2_s[:18]))
+
+                    # Paragraph-end 1-CJK-char + punctuation orphan line check
+                    is_para_end_next = False
+                    if li + 2 >= len(blines):
+                        is_para_end_next = True
+                    else:
+                        nn = blines[li + 2]
+                        nn_s = "".join(c["text"] for c in nn).strip()
+                        if (
+                            (nn[0]["top"] - nxt[0]["top"]) >= max_body_dy
+                            or nn[0]["x0"] >= left_margin_pt + 10.0
+                            or re.match(r"^(?:图|表)\d+-\d+|^\d+(?:\.\d+)*\s", nn_s)
                         ):
-                            fig_splits.append((pi, t1[-10:], t2[:10]))
-                        if (re.search(r"[^A-Za-z0-9_][A-Za-z]$", t1) and re.match(r"^[A-Za-z]", t2)) or (
-                            re.search(r"[A-Za-z]$", t1) and re.match(r"^[A-Za-z](?:[^A-Za-z0-9_]|$)", t2)
-                        ):
-                            single_splits.append((pi, t1[-12:], t2[:12]))
-                        for a, b in zip(ln, ln[1:]):
-                            g = (a["x1"] - a["x0"]) if a["text"] == " " else (b["x0"] - a["x1"])
-                            if g > widegap_threshold:
-                                body_widegaps.append((pi, round(g, 1), a["text"], b["text"], t1[:32]))
+                            is_para_end_next = True
+                    if is_para_end_next and re.fullmatch(r"[\u4e00-\u9fff][，。；：！？、）\)\"”’]+", t2_s):
+                        para_orphans.append((f"P{pi}", t1_s[-14:], t2_s))
+
+                    if re.match(r"^[•·\-]\s", t1):
+                        continue
+
+                    # Skip if previous line ended with sentence punctuation AND right-edge gap is huge (true paragraph end with unindented next line)
+                    rgap = page_rmargin - ln[-1]["x1"]
+                    if rgap > 12.0 and not re.search(r"[。！？：；）\)]$", t1_s):
+                        body_rgaps.append((pi, round(rgap, 1), t1[-18:], t2[:18]))
+                    if t2.startswith(" "):
+                        lead_spaces.append((pi, t2[:25]))
+                    if re.search(r"[\d+\-=]$", t1) and re.match(r"^\d", t2):
+                        # Allow natural hyphenated identifiers like ESI-01 / mac-vrf-10010 when not standalone sign
+                        if not re.search(r"[A-Za-z]-$", t1):
+                            num_splits.append((f"P{pi}", t1[-10:], t2[:10]))
+                    if (re.search(r"[图表]$", t1) and re.match(r"^\d+-\d+", t2)) or (
+                        re.search(r"[图表]\d+$", t1) and re.match(r"^-\d+", t2)
+                    ):
+                        fig_splits.append((pi, t1[-10:], t2[:10]))
+                    if (re.search(r"[^A-Za-z0-9_][A-Za-z]$", t1) and re.match(r"^[A-Za-z]", t2)) or (
+                        re.search(r"[A-Za-z]$", t1) and re.match(r"^[A-Za-z](?:[^A-Za-z0-9_]|$)", t2)
+                    ):
+                        single_splits.append((pi, t1[-12:], t2[:12]))
+                    for a, b in zip(ln, ln[1:]):
+                        g = (a["x1"] - a["x0"]) if a["text"] == " " else (b["x0"] - a["x1"])
+                        if g > widegap_threshold:
+                            body_widegaps.append((pi, round(g, 1), a["text"], b["text"], t1[:32]))
 
         print(
             f"  Glyph CMap integrity (all {n_pages} pages): broken/empty={len(broken_glyphs)} | "
@@ -750,10 +1149,14 @@ def audit_pdf_layout(
         print(f"  Nested tables per page: {nested_tables_info}")
         print(
             f"  body_rgaps(>12pt)={len(body_rgaps)} | tbl_rgaps(>14pt)={len(tbl_rgaps)} | "
-            f"widegaps(>{widegap_threshold:.1f}pt)={len(body_widegaps)} | lead_spaces={len(lead_spaces)}"
+            f"widegaps(>{widegap_threshold:.1f}pt)={len(body_widegaps)} | "
+            f"cjk_stretch(>{max_cjk_stretch:.1f}pt)={len(cjk_stretch)} | lead_spaces={len(lead_spaces)}"
         )
         print(
-            f"  num_splits={len(num_splits)} | fig_splits={len(fig_splits)} | single_letter_splits={len(single_splits)}"
+            f"  num_splits={len(num_splits)} | unit_splits={len(unit_splits)} | "
+            f"fig_splits={len(fig_splits)} | single_letter_splits={len(single_splits)} | "
+            f"leading_slash_wraps={len(leading_slash_wraps)} | "
+            f"orphans(para={len(para_orphans)}, tbl={len(tbl_orphans)})"
         )
 
         # Bottom-of-page whitespace audit (exclude intentional breaks before References/Acknowledgments & final page)
@@ -801,25 +1204,39 @@ def audit_pdf_layout(
         if check_refs and ref_page_indices:
             _audit_references_pages(pdf, ref_page_indices, issues)
 
+        if check_links:
+            _audit_pdf_links(pdf, ref_page_indices, issues)
+
         for name, arr in [
             ("body_rgaps", body_rgaps),
             ("tbl_rgaps", tbl_rgaps),
             ("widegaps", body_widegaps),
+            ("cjk_stretch", cjk_stretch),
             ("lead_spaces", lead_spaces),
             ("num_splits", num_splits),
+            ("unit_splits", unit_splits),
             ("fig_splits", fig_splits),
             ("single_letter_splits", single_splits),
+            ("leading_slash_wraps", leading_slash_wraps),
         ]:
             if arr:
                 issues.append(f"{name}={len(arr)}: {arr[:3]}")
-                for item in arr[:5]:
+                for item in arr[:10]:
                     print(f"    [WARN {name}] {item}")
+
+        all_orphans = [("para", o) for o in para_orphans] + [("tbl", o) for o in tbl_orphans]
+        if all_orphans:
+            if strict_orphans:
+                issues.append(f"orphans={len(all_orphans)}: {[o for _, o in all_orphans[:4]]}")
+            for kind, o in all_orphans[:12]:
+                tag = "WARN orphan" if strict_orphans else "HINT orphan"
+                print(f"    [{tag}] ({kind}) {o}")
 
     return issues
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Audit CJK technical .docx and exported PDF layout, OMML glyphs, and metadata (v3).")
+    ap = argparse.ArgumentParser(description="Audit CJK technical .docx and exported PDF layout, OMML glyphs, links, and metadata (v3.1.0).")
     ap.add_argument("--docx", required=True, help="Target .docx path")
     ap.add_argument("--pdf", help="Existing exported PDF path")
     ap.add_argument("--export-pdf", action="store_true", help="Export temporary PDF via Word COM")
@@ -829,21 +1246,27 @@ def main():
     ap.add_argument("--body-start-page", type=int, default=3)
     ap.add_argument("--max-body-dy", type=float, default=None, help="Override consecutive body line dy ceiling in pt (default: auto from docGrid linePitch)")
     ap.add_argument("--widegap-threshold", type=float, default=7.5, help="Flag inter-word gaps wider than N pt in body prose (default: 7.5)")
+    ap.add_argument("--max-cjk-stretch", type=float, default=2.2, help="Fail if non-final body prose line avg adjacent CJK gap exceeds N pt (default: 2.2)")
     ap.add_argument("--max-bottom-gap", type=float, default=None, help="Fail if any continuous body page has bottom gap > N pt (e.g. 36)")
     ap.add_argument("--report-gaps", action="store_true", help="Print per-page bottom gap table for all body pages")
     ap.add_argument("--no-check-refs", action="store_true", help="Skip References page coordinate audit")
     ap.add_argument("--strict-omml", action="store_true", help="Fail if OMML uses WPS-unsafe math-italic without <m:nor/>")
+    ap.add_argument("--strict-orphans", action="store_true", help="Fail on 1-CJK-char paragraph-end and table-cell orphan wrap tails (default: [HINT orphan])")
+    ap.add_argument("--check-links", action="store_true", help="Audit DOCX hyperlinks/rels, PDF /Annots, private-IP explicit URLs (FAIL), and Edge IANA-TLD auto-link risk (INFO)")
     ap.add_argument("--check-metadata", action="store_true", help="Audit DOCX core/app/custom.xml and PDF metadata for WPS fingerprints")
     ap.add_argument("--forbid-year", type=int, default=None, help="Fail if DOCX/PDF metadata or ZIP timestamps contain this year (e.g. 2026)")
     ap.add_argument("--validator", default=DEFAULT_VALIDATOR, help="Optional path to OOXML validate.py")
     args = ap.parse_args()
 
+    has_pdf = bool(args.pdf or args.export_pdf)
     all_issues, meta = audit_docx_xml(
         args.docx,
         validator_path=args.validator,
         check_metadata=args.check_metadata,
         forbid_year=args.forbid_year,
         strict_omml=args.strict_omml,
+        check_links=args.check_links,
+        has_pdf=has_pdf,
     )
 
     tmp_pdf = None
@@ -866,11 +1289,14 @@ def main():
                     left_margin_pt=meta["left_margin_pt"],
                     max_body_dy=args.max_body_dy if args.max_body_dy is not None else meta["recommended_max_dy"],
                     widegap_threshold=args.widegap_threshold,
+                    max_cjk_stretch=args.max_cjk_stretch,
                     max_bottom_gap=args.max_bottom_gap,
                     report_gaps=args.report_gaps,
                     check_refs=not args.no_check_refs,
                     check_metadata=args.check_metadata,
                     forbid_year=args.forbid_year,
+                    strict_orphans=args.strict_orphans,
+                    check_links=args.check_links,
                 )
             )
     finally:

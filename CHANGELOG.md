@@ -1,6 +1,30 @@
 # Changelog
 
-本项目记录 `cjk-docx-polish` 三次主要实战迭代演进（对应 GitHub Releases `v1.0.0`、`v2.0.0`、`v3.0.0`）。
+本项目记录 `cjk-docx-polish` 四次实战迭代演进（对应 GitHub Releases `v1.0.0`、`v2.0.0`、`v3.0.0`、`v3.1.0`）。
+
+---
+
+## [v3.1.0] — 多代码块防误屏蔽、CJK 均匀拉散、微排版与 PDF 链接审计升级
+
+基于 35 页毕业论文全页高清对抗审计与 Edge PDF 客户端自动超链接取证，补齐 v3.0.0 的 5 类隐蔽排版/脚本盲区：
+
+### 新增功能与关键修复
+1. **修复同页多代码块误合为假“三线表”屏蔽正文的严重盲区（`audit_docx_layout.py`）**
+   - `_detect_excluded_block_bboxes()` 在提取三线表横线前，剔除落在阴影块顶/底边缘 `±3 pt` 内的全部水平边框线，并严格校验三道横线起止水平跨度一致（`abs(x0_0 - x0_2) < 6` 且 `abs(x1_0 - x1_2) < 6`）及区间内无章节标题，根除同页双代码块拼出 `400+ pt` 假三线表屏蔽中间正文的问题。
+2. **新增 CJK 均匀拉散行检测（`audit_docx_layout.py --max-cjk-stretch`，默认 `2.2 pt`）**
+   - 扫描所有非段末正文行（含跨页延续的页底末行）中 `>= 4` 对相邻汉字的平均字距 `avg_cjk`，超标直接作为 FAIL 项报错并定位触发换行的下一行词头，解决长 token 掉行把余量均匀摊到汉字上（`2.2–4.0 pt`）绕过 `widegap > 7.5 pt` 检查的盲区。
+3. **新增三项微排版体检（`audit_docx_layout.py`）**
+   - **跨行数字-单位断开（`unit_splits`）**：覆盖摘要、正文、网格表及通过垂直空白栅格自动识别列界的三线表单元格，拦截行尾 `\d$` 紧接次行 SI/存储/速率单位（如 `0.393~0.492 / ms`、`10 / GB）`）；
+   - **行首斜杠折行（`leading_slash_wraps`）**：拦截非等宽代码、非路径项的正文行以 `/` 开头（如 `/企微`、`/出向`）；
+   - **1 字孤行提示与可选门禁（`[HINT orphan]` / `--strict-orphans`）**：检测段末 1 汉字 + 标点孤行与三线表/网格表单元格 1 汉字折行尾，默认输出提示，传 `--strict-orphans` 升级为强制失败。
+4. **新增链接与 Edge 自动超链接风险审计模式（`audit_docx_layout.py --check-links`）**
+   - 审计 DOCX `<w:hyperlink>`/`*.rels` 与 PDF 全页 `/Annots`（区分目录内部 `/Dest`、外部 `/URI` 与违反 PDF/UA 的空 `/Link`）；
+   - 强制拦截指向私网/回环地址（`10.`、`127.`、`192.168.`、`172.16–31.`、`localhost`）的显式 `http(s)://` URL（FAIL `dead_private_urls`）；
+   - 将非参考文献页中的 IANA TLD 文件名/镜像/URN（`.sh`/`.py`/`.io`/`.com` 等）报告为 `[INFO edge_autolink]`（非报错），阐明 Edge Adobe Acrobat 引擎客户端启发式行为并警示严禁使用 `\u200b` 或空 `/Link` hack。
+5. **修复二元运算符不对称去空格 Bug（`fix_docx_cjk.py`）**
+   - 修复 `clean_prose_text()` 将 `主机 + 3 个`、`容器 + gNMIc`、`模板渲染 + Python` 错误压缩成左紧右松（`主机+ 3`）的缺陷；改用正向前瞻保留二元运算符两侧对称留白，仅收紧紧贴数字/字母的一元符号或路径前缀（`+30`、`-1`、`/interface`）。
+6. **避坑手册与文档同步升级**
+   - `references/ooxml_pitfalls.md` 扩充至 **21 大避坑速查手册**（新增 #19 Edge 自动超链接取证边界与私网死链、#20 CJK 均匀拉散与同页双代码块误屏蔽、#21 二元运算符/跨行单位/行首斜杠/单字孤行治理）；同步更新 `SKILL.md` 与 `README.md`。
 
 ---
 
