@@ -1,30 +1,35 @@
 # -*- coding: utf-8 -*-
-"""通用中文/中英混排 DOCX 一键排版、OMML 兼容与 OOXML 规范修复脚本（v3.1.0）。
+"""通用中文/中英混排 DOCX 一键排版、图片段矫正、OMML 兼容与 OOXML 规范修复脚本（v4.0.0）。
 
 功能：
-1. 对符合条件的长正文与表格说明单元格写入原生 OOXML 中文排版属性：
+1. 受众场景一键预设（--preset {thesis,report,b2b,c2c}）：按学位论文、技术实验报告、B端商业方案/标书、C端产品手册自动装配最优修复组合；
+2. 对符合条件的长正文与表格说明单元格写入原生 OOXML 中文排版属性：
    - JUSTIFY 两端对齐 + kinsoku="1" + overflowPunct="1" + autoSpaceDE="1" + autoSpaceDN="1"
-   - 支持 --no-wordwrap0（面向学位论文：仅靠清理中英边界手工空格 + 原生微距，不机械撕裂 SSH/IP/表5-1 等短缩写）
+   - 支持 --no-wordwrap0（面向学位论文/B端/C端：仅靠清理中英边界手工空格 + 原生微距，不机械撕裂 SSH/IP/表5-1 等短缩写）
      或默认写入 w:wordWrap="0"（面向密集长代码标识符的课程实验报告）
    - 自动识别以长 URN/命名空间/URL 开头的短列表项并保持左对齐，防止强行两端对齐产生 12pt+ 拉伸大河
    - 严格按 ECMA-376 CT_PPr 顺序插入，不写入任何零宽/不可见字符
-2. 清理同一 run 内中英文/中数字边界多余手工普通空格（保留编号 '1. ' 与图注 '图1-1 '，跳过等宽代码 run）
-3. 可选修复参考文献段落（--fix-refs）：统一 [N]\\t正文 悬挂制表符（默认 21pt）、中英文统一两端对齐、
+3. 清理同一 run 内中英文/中数字边界多余手工普通空格（保留编号 '1. ' 与图注 '图1-1 '、对称保留二元运算符空格，跳过等宽代码 run）
+4. 可选修复参考文献段落（--fix-refs）：统一 [N]\\t正文 悬挂制表符（默认 21pt）、中英文统一两端对齐、
    关闭 snapToGrid 并设精确行距/段后距，根治中英混排右端参差与序号回行错位
-4. 可选修复表后被文档网格撑大的空白隔离段（--fix-table-spacers）：设为 snapToGrid="0" + 精确 6pt 高度
-5. 可选修复旧 .doc 模板 compressPunctuation 导致的 URL 整条踢行（--fix-url-wrap -> doNotCompress）
-6. 可选修复 OMML 公式跨套件缺字（--fix-omml）：将 Cambria Math 数学斜体 (<m:sty m:val="i"/> / 默认斜体)
+5. 可选修复表后被文档网格撑大的空白隔离段（--fix-table-spacers）：设为 snapToGrid="0" + 精确 6pt 高度
+6. 可选修复图片宿主段落（--fix-image-paras）：强制单倍行距（line="240" lineRule="auto"）、snapToGrid="0"、
+   清除继承的首行缩进（firstLine="0" 防图片右偏）、紧跟图注时补齐 keepNext="1"（防图与图注跨页分离），
+   根治图片继承 1.5 倍行距被上方撑出 50% 隐形大空白的通病
+7. 可选修复旧 .doc 模板 compressPunctuation 导致的 URL 整条踢行（--fix-url-wrap -> doNotCompress）
+8. 可选修复 OMML 公式跨套件缺字（--fix-omml）：将 Cambria Math 数学斜体 (<m:sty m:val="i"/> / 默认斜体)
    无损转换为原生正常文本模式 (<m:rPr><m:nor/></m:rPr>) + Times New Roman（仅对变量加 <w:i/><w:iCs/>），
    彻底根治 WPS/阅读器将 OMML 斜体映射到 SMP 码位导致的 [?] 缺字方框与 PDF 空 CMap 问题；
    并在默认 XML 终态净化中自动清除 WPS COM 在 <m:nor/> 下违规注入的互斥 <m:sty>/<m:scr>/<m:lit>
-7. 可选净化文档元数据与 WPS 追踪指纹（--sanitize-metadata）：重写干净的 docProps/core.xml 与 app.xml，
+9. 可选净化文档元数据与 WPS 追踪指纹（--sanitize-metadata）：重写干净的 docProps/core.xml 与 app.xml，
    安全移除 docProps/custom.xml（含 [Content_Types].xml 与 _rels/.rels 联动清理），并支持统一 ZIP 条目时间戳
-8. 修复 word/document.xml 与 word/styles.xml 子元素顺序、补齐 <w:shd w:val="clear"/>、
-   移除 word/settings.xml 废弃的 <w:uiCompat97To2003/>，清除 ZIP 空目录条目，通过内存 BytesIO 一次落盘规避 Windows 文件锁冲突。
+10. 修复 word/document.xml 与 word/styles.xml 子元素顺序、补齐 <w:shd w:val="clear"/>、
+    移除 word/settings.xml 废弃的 <w:uiCompat97To2003/>，清除 ZIP 空目录条目，通过内存 BytesIO 一次落盘规避 Windows 文件锁冲突。
 
 用法示例：
-  python fix_docx_cjk.py --input report.docx --output report_fixed.docx
-  python fix_docx_cjk.py --input thesis.docx --output thesis_fixed.docx --no-wordwrap0 --fix-url-wrap --fix-refs --fix-table-spacers --fix-omml --sanitize-metadata --author "张三"
+  python fix_docx_cjk.py --input thesis.docx --output thesis_fixed.docx --preset thesis
+  python fix_docx_cjk.py --input proposal.docx --output proposal_fixed.docx --preset b2b --author "项目组"
+  python fix_docx_cjk.py --input report.docx --output report_fixed.docx --preset report
 """
 import argparse
 import datetime
@@ -298,6 +303,89 @@ def fix_table_spacers_in_doc(doc, spacer_pt=6.0, skip_set=None):
     return fixed
 
 
+def fix_image_paragraphs_in_doc(doc, skip_set=None):
+    """修复正文图片宿主段落：强制单倍行距 + snapToGrid=0 + 清除首行缩进 + 紧邻图注时加 keepNext。"""
+    body = doc.element.body
+    children = list(body)
+    fixed = 0
+    skip_set = skip_set or set()
+    has_multi_sec = len(body.xpath(".//*[local-name()='sectPr']")) > 1
+    past_cover = not has_multi_sec
+
+    for idx, el in enumerate(children):
+        if not past_cover:
+            ppr_c = el.find(qn("w:pPr")) if el.tag == qn("w:p") else None
+            if ppr_c is not None and ppr_c.find(qn("w:sectPr")) is not None:
+                past_cover = True
+            continue
+        if el.tag != qn("w:p") or el in skip_set:
+            continue
+        has_draw = bool(el.xpath(".//*[local-name()='drawing' or local-name()='pict']"))
+        if not has_draw:
+            continue
+        # Only fix standalone figure paragraphs (not inline icon inside a long prose line)
+        txt = "".join(t.text or "" for t in el.iter(qn("w:t"))).strip()
+        if len(txt) > 12:
+            continue
+
+        pPr = el.find(qn("w:pPr"))
+        if pPr is None:
+            pPr = OxmlElement("w:pPr")
+            el.insert(0, pPr)
+
+        changed = False
+        snap = pPr.find(qn("w:snapToGrid"))
+        if snap is None or snap.get(qn("w:val")) != "0":
+            set_ppr_onoff(pPr, "snapToGrid", "0")
+            changed = True
+
+        sp = pPr.find(qn("w:spacing"))
+        cur_line = sp.get(qn("w:line")) if sp is not None else None
+        cur_rule = sp.get(qn("w:lineRule")) if sp is not None else None
+        if sp is None or cur_rule != "auto" or cur_line != "240":
+            before_val = sp.get(qn("w:before")) if (sp is not None and sp.get(qn("w:before")) is not None) else "80"
+            after_val = sp.get(qn("w:after")) if (sp is not None and sp.get(qn("w:after")) is not None) else "40"
+            sp_new = OxmlElement("w:spacing")
+            sp_new.set(qn("w:before"), before_val)
+            sp_new.set(qn("w:after"), after_val)
+            sp_new.set(qn("w:line"), "240")
+            sp_new.set(qn("w:lineRule"), "auto")
+            insert_ordered(pPr, sp_new, _PPR_ORDER)
+            changed = True
+
+        ind = pPr.find(qn("w:ind"))
+        fl = ind.get(qn("w:firstLine")) if ind is not None else None
+        flc = ind.get(qn("w:firstLineChars")) if ind is not None else None
+        if ind is None or fl != "0" or (flc is not None and flc != "0"):
+            ind_new = OxmlElement("w:ind")
+            if ind is not None:
+                for k, v in ind.attrib.items():
+                    if k not in (qn("w:firstLine"), qn("w:firstLineChars")):
+                        ind_new.set(k, v)
+            ind_new.set(qn("w:firstLine"), "0")
+            insert_ordered(pPr, ind_new, _PPR_ORDER)
+            changed = True
+
+        # Keep image bound to its immediately following figure caption
+        nxt_txt = ""
+        for j in range(idx + 1, min(idx + 3, len(children))):
+            if children[j].tag != qn("w:p"):
+                break
+            cand = "".join(t.text or "" for t in children[j].iter(qn("w:t"))).strip()
+            if cand:
+                nxt_txt = cand
+                break
+        if re.match(r"^(?:图\s*\d+|Figure\s+\d+|Fig\.\s*\d+)", nxt_txt, re.IGNORECASE):
+            kn = pPr.find(qn("w:keepNext"))
+            if kn is None or kn.get(qn("w:val")) == "0":
+                set_ppr_onoff(pPr, "keepNext", "1")
+                changed = True
+
+        if changed:
+            fixed += 1
+    return fixed
+
+
 def _sort_children_by_order(root, parent_tag, order_map):
     changed = 0
     for parent in root.iter(f"{{{W_NS}}}{parent_tag}"):
@@ -411,6 +499,10 @@ def repair_settings_xml(raw_bytes, fix_url_wrap=False):
     for el in list(root.findall(f"{{{W_NS}}}uiCompat97To2003")):
         root.remove(el)
         changed += 1
+    for z_el in root.findall(f"{{{W_NS}}}zoom"):
+        if f"{{{W_NS}}}percent" not in z_el.attrib:
+            z_el.set(f"{{{W_NS}}}percent", "100")
+            changed += 1
     if fix_url_wrap:
         csc = root.find(f"{{{W_NS}}}characterSpacingControl")
         if csc is not None and csc.get(f"{{{W_NS}}}val") != "doNotCompress":
@@ -547,6 +639,7 @@ def process_docx(
     ref_line_pt=17.2,
     ref_space_after_pt=6.8,
     fix_table_spacers=False,
+    fix_image_paras=False,
     fix_omml=False,
     sanitize_metadata=False,
     author="",
@@ -599,6 +692,7 @@ def process_docx(
                             cleaned_runs += 1
 
     spacers_fixed = fix_table_spacers_in_doc(doc, skip_set=top_set) if fix_table_spacers else 0
+    img_paras_fixed = fix_image_paragraphs_in_doc(doc, skip_set=top_set) if fix_image_paras else 0
 
     raw_buf = io.BytesIO()
     doc.save(raw_buf)
@@ -619,7 +713,7 @@ def process_docx(
         f"[OK] Saved: {out_path}\n"
         f"     patched_prose={patched_prose} (wordWrap0={use_wordwrap0}), patched_refs={patched_refs}, "
         f"urn_lists_left={patched_urn_lists}, cleaned_runs={cleaned_runs}, table_spacers_fixed={spacers_fixed}, "
-        f"zip_dirs_removed={dir_rm}, doc_nodes_fixed={doc_fix} (fix_omml={fix_omml}), "
+        f"img_paras_fixed={img_paras_fixed}, zip_dirs_removed={dir_rm}, doc_nodes_fixed={doc_fix} (fix_omml={fix_omml}), "
         f"styles_reordered={st_fix}, settings_fixed={set_fix}, metadata_sanitized={meta_fix}"
     )
 
@@ -631,14 +725,56 @@ def _parse_zip_date(date_str):
     return (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
 
 
+PRESETS = {
+    "thesis": {
+        "no_wordwrap0": True,
+        "fix_url_wrap": True,
+        "fix_refs": True,
+        "fix_table_spacers": True,
+        "fix_image_paras": True,
+        "fix_omml": True,
+        "sanitize_metadata": False,
+    },
+    "report": {
+        "no_wordwrap0": False,
+        "fix_url_wrap": True,
+        "fix_refs": False,
+        "fix_table_spacers": True,
+        "fix_image_paras": True,
+        "fix_omml": True,
+        "sanitize_metadata": False,
+    },
+    "b2b": {
+        "no_wordwrap0": True,
+        "fix_url_wrap": True,
+        "fix_refs": False,
+        "fix_table_spacers": True,
+        "fix_image_paras": True,
+        "fix_omml": True,
+        "sanitize_metadata": True,
+    },
+    "c2c": {
+        "no_wordwrap0": True,
+        "fix_url_wrap": True,
+        "fix_refs": False,
+        "fix_table_spacers": True,
+        "fix_image_paras": True,
+        "fix_omml": False,
+        "sanitize_metadata": False,
+    },
+}
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Fix CJK/Latin line-wrap spacing, OMML WPS glyphs, References, metadata, and OOXML compliance (v3.1.0).")
+    ap = argparse.ArgumentParser(description="Fix CJK/Latin line-wrap spacing, image paragraphs, OMML WPS glyphs, References, metadata, and OOXML compliance (v4.0.0).")
     ap.add_argument("--input", "-i", required=True, help="Input .docx path")
     ap.add_argument("--output", "-o", help="Output .docx path (required unless --in-place)")
     ap.add_argument("--in-place", action="store_true", help="Overwrite input file in place")
+    ap.add_argument("--preset", choices=sorted(PRESETS.keys()), default=None, help="Audience preset: thesis (学位论文), report (实验/技术报告), b2b (企业方案/标书), c2c (C端产品手册)")
     ap.add_argument("--min-chars", type=int, default=24, help="Min char length to treat a paragraph as prose (default: 24)")
     ap.add_argument("--no-clean-spaces", action="store_true", help="Do not modify spaces inside runs")
-    ap.add_argument("--no-wordwrap0", action="store_true", help="Keep Latin word boundaries intact (recommended for formal theses)")
+    ap.add_argument("--no-wordwrap0", action="store_true", help="Keep Latin word boundaries intact (recommended for formal theses / B2B / C2C)")
+    ap.add_argument("--allow-wordwrap0", action="store_true", help="Explicitly allow w:wordWrap=0 even when --preset disables it")
     ap.add_argument("--skip-top-paras", type=int, default=0, help="Skip first N top-level paragraphs (e.g. cover)")
     ap.add_argument("--fix-url-wrap", action="store_true", help="Set characterSpacingControl=doNotCompress so hyphenated URLs wrap cleanly")
     ap.add_argument("--fix-refs", action="store_true", help="Unify [N] References with hanging tab stop, JUSTIFY, and snapToGrid=0")
@@ -646,6 +782,7 @@ def main():
     ap.add_argument("--ref-line-pt", type=float, default=17.2, help="Exact line spacing for References (default: 17.2 pt)")
     ap.add_argument("--ref-space-after-pt", type=float, default=6.8, help="Space after each Reference entry (default: 6.8 pt)")
     ap.add_argument("--fix-table-spacers", action="store_true", help="Shrink grid-snapped empty paragraphs right after tables to exact 6pt")
+    ap.add_argument("--fix-image-paras", action="store_true", help="Fix image paragraphs: single line spacing (240 auto), snapToGrid=0, firstLine=0, keepNext=1 before captions")
     ap.add_argument("--fix-omml", action="store_true", help="Convert OMML Cambria Math italic runs to <m:nor/> + Times New Roman to prevent WPS [?] tofu boxes")
     ap.add_argument("--sanitize-metadata", action="store_true", help="Sanitize docProps/core.xml & app.xml and cleanly drop WPS docProps/custom.xml")
     ap.add_argument("--author", default="", help="Author name for core.xml when --sanitize-metadata is enabled")
@@ -658,21 +795,32 @@ def main():
     out_path = args.input if args.in_place else args.output
     if not out_path:
         ap.error("Provide --output or --in-place.")
+
+    cfg = PRESETS.get(args.preset, {}) if args.preset else {}
+    no_wordwrap0 = (args.no_wordwrap0 or cfg.get("no_wordwrap0", False)) and not args.allow_wordwrap0
+    fix_url_wrap = args.fix_url_wrap or cfg.get("fix_url_wrap", False)
+    fix_refs = args.fix_refs or cfg.get("fix_refs", False)
+    fix_table_spacers = args.fix_table_spacers or cfg.get("fix_table_spacers", False)
+    fix_image_paras = args.fix_image_paras or cfg.get("fix_image_paras", False)
+    fix_omml = args.fix_omml or cfg.get("fix_omml", False)
+    sanitize_metadata = args.sanitize_metadata or cfg.get("sanitize_metadata", False)
+
     process_docx(
         args.input,
         out_path,
         min_chars=args.min_chars,
         clean_spaces=not args.no_clean_spaces,
         skip_top_paras=args.skip_top_paras,
-        use_wordwrap0=not args.no_wordwrap0,
-        fix_url_wrap=args.fix_url_wrap,
-        fix_refs=args.fix_refs,
+        use_wordwrap0=not no_wordwrap0,
+        fix_url_wrap=fix_url_wrap,
+        fix_refs=fix_refs,
         ref_indent_pt=args.ref_indent_pt,
         ref_line_pt=args.ref_line_pt,
         ref_space_after_pt=args.ref_space_after_pt,
-        fix_table_spacers=args.fix_table_spacers,
-        fix_omml=args.fix_omml,
-        sanitize_metadata=args.sanitize_metadata,
+        fix_table_spacers=fix_table_spacers,
+        fix_image_paras=fix_image_paras,
+        fix_omml=fix_omml,
+        sanitize_metadata=sanitize_metadata,
         author=args.author,
         title=args.title,
         created_iso=args.created,

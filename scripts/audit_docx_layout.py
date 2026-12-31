@@ -1,16 +1,27 @@
 # -*- coding: utf-8 -*-
-"""通用中文技术类 DOCX + PDF 坐标级排版体检脚本（v3.1.0）。
+"""通用中文技术类 DOCX + PDF 全维度排版与印刷级图文体检脚本（v4.0.0）。
 
 检查维度：
-1. DOCX XML 静态体检：
+1. 受众场景预设（--profile {thesis,report,b2b,c2c}）：
+   - thesis（学位论文）：页底留白 ≤36pt、CJK 拉散 ≤2.2pt、strict-omml、链接/元数据/图文印刷体检、参考文献体检全开
+   - report（技术/实验报告）：页底留白 ≤48pt、strict-omml、链接/图文印刷体检
+   - b2b（企业商业方案/标书）：页底留白 ≤48pt、strict-omml、元数据净化核验、链接/图文印刷体检
+   - c2c（C端产品手册/指南）：页底留白 ≤54pt、链接/图文印刷体检
+2. DOCX XML 静态与图文印刷级体检：
    - ZIP 目录项、红字提示、占位符、隐藏断行字符（ZWSP/ZWNJ/SHY/NBSP）、wordWrap=0 统计、图/表编号提取
-   - 文档网格（docGrid linePitch）、characterSpacingControl（compressPunctuation 预警）及表后网格撑大空段检测
+   - 文档网格（docGrid linePitch）、有效版心宽度（cm）、characterSpacingControl（compressPunctuation 预警）及表后网格撑大空段检测
+   - 印刷级图文专项体检（--check-figures）：
+     * 图片宿主段落是否关闭 snapToGrid、采用单倍行距（防 1.5× 撑高 50%）且清除首行缩进（防图片右偏）
+     * 嵌入有效分辨率（Effective DPI = 像素宽 / 嵌入英寸宽，拦截 < --min-fig-dpi 的糊图）
+     * 宽幅图嵌入宽度检查（宽幅示意图/截图嵌入 < --min-fig-width-cm 时预警微缩字号风险）
+     * 非纯白浅底色块底图提示（建议纯白 #FFFFFF 融入 A4 纸面，消除贴纸感）
+     * 图/表编号连续性检查（分章查漏/查重）及正文交叉引用核查（捕获从未在正文中引用的孤立图表）
    - OMML 公式合规与跨套件安全扫描：检测 WPS 易触发 [?] 缺字的 Cambria Math 数学斜体 (<m:sty m:val="i"/> / 默认斜体)
      及 WPS COM 保存时在 <m:nor/> 下违规注入的 <m:sty>/<m:scr>/<m:lit>
    - 文档元数据与隐私指纹体检（--check-metadata / --forbid-year）：核查 core.xml、app.xml 与 custom.xml WPS 追踪字段
    - 链接与外链关系体检（--check-links）：核查 DOCX <w:hyperlink> 与 *.rels 外链关系
-2. 联动 docx 技能 validate.py 执行严格 OOXML XSD 校验（缺失时自动退回内置 CT_PPr/CT_Style/CT_Shd 顺序检查）；
-3. PDF 坐标级与字形级全维度体检（通过 Word COM 只读导出或读取已有 PDF）：
+3. 联动 docx 技能 validate.py 执行严格 OOXML XSD 校验（缺失时自动退回内置 CT_PPr/CT_Style/CT_Shd 顺序检查）；
+4. PDF 坐标级与字形级全维度体检（通过 Word COM 只读导出或读取已有 PDF）：
    - 全页字形与 ToUnicode CMap 体检：捕获任何空字符 ''、替换符 U+FFFD、SMP 扩展区数学码位 (>U+FFFF) 与可疑 CambriaMath 子集
    - 科技排版单位误斜体启发式预警（如 15 s、30 ms 等数字+SI单位误用斜体，违背 GB/T 3102.11）
    - 总页数区间检查、第 2 页空白检查（可选）、封面水平下划线右端对齐度 (x1)
@@ -22,10 +33,11 @@
    - 可选 PDF 元数据与 XMP 审计（需 pypdf）
 
 用法示例：
-  python audit_docx_layout.py --docx thesis.docx --export-pdf --body-start-page 6 --report-gaps --max-bottom-gap 36
-  python audit_docx_layout.py --docx thesis.docx --pdf thesis.pdf --body-start-page 6 --max-bottom-gap 36 --max-cjk-stretch 2.2 --check-links --check-metadata
+  python audit_docx_layout.py --docx thesis.docx --pdf thesis.pdf --profile thesis --body-start-page 6 --report-gaps
+  python audit_docx_layout.py --docx proposal.docx --export-pdf --profile b2b --report-gaps
 """
 import argparse
+import io
 import os
 import re
 import subprocess
@@ -36,6 +48,8 @@ import xml.etree.ElementTree as ET
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
+A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 R_OFF = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
 DC = "{http://purl.org/dc/elements/1.1/}"
@@ -73,11 +87,19 @@ def export_pdf_via_word(docx_path, out_pdf):
 
 
 def _extract_docx_layout_meta(root, settings_xml):
-    """Extract bottom margin (pt), left margin (pt), docGrid linePitch, characterSpacingControl, and grid-snapped table spacers."""
+    """Extract page/margin dims (pt & text_width_cm), docGrid linePitch, characterSpacingControl, and grid-snapped table spacers."""
     bottom_margin_pt = 72.0
     left_margin_pt = 85.0
+    right_margin_pt = 70.9
+    page_width_pt = 595.3
     doc_grids = []
     for sp in root.iter(W + "sectPr"):
+        ps = sp.find(W + "pgSz")
+        if ps is not None and ps.get(W + "w"):
+            try:
+                page_width_pt = int(ps.get(W + "w")) / 20.0
+            except ValueError:
+                pass
         pm = sp.find(W + "pgMar")
         if pm is not None:
             if pm.get(W + "bottom"):
@@ -88,6 +110,11 @@ def _extract_docx_layout_meta(root, settings_xml):
             if pm.get(W + "left"):
                 try:
                     left_margin_pt = int(pm.get(W + "left")) / 20.0
+                except ValueError:
+                    pass
+            if pm.get(W + "right"):
+                try:
+                    right_margin_pt = int(pm.get(W + "right")) / 20.0
                 except ValueError:
                     pass
         dg = sp.find(W + "docGrid")
@@ -142,10 +169,13 @@ def _extract_docx_layout_meta(root, settings_xml):
     # Compute dynamic body line-spacing ceiling from docGrid linePitch (dxa -> pt)
     max_pitch_pt = max((int(lp) / 20.0 for lp in doc_grids if lp.isdigit()), default=15.6)
     recommended_max_dy = max(22.0, round(max_pitch_pt * 1.75, 1))
+    text_width_cm = round(max(8.0, (page_width_pt - left_margin_pt - right_margin_pt) * 2.54 / 72.0), 2)
 
     return {
         "bottom_margin_pt": bottom_margin_pt,
         "left_margin_pt": left_margin_pt,
+        "right_margin_pt": right_margin_pt,
+        "text_width_cm": text_width_cm,
         "doc_grids": sorted(set(doc_grids)),
         "recommended_max_dy": recommended_max_dy,
         "csc_val": csc_val,
@@ -273,6 +303,191 @@ def _audit_docx_links(z):
     }
 
 
+def _audit_docx_figures(z, root, all_paras, text_width_cm, min_fig_dpi=200.0, min_fig_width_cm=12.5):
+    """Audit embedded figure resolution, print width, image-paragraph spacing/indent, corner background, and caption numbering/cross-refs."""
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None
+
+    rels_map = {}
+    if "word/_rels/document.xml.rels" in z.namelist():
+        try:
+            rroot = ET.fromstring(z.read("word/_rels/document.xml.rels"))
+            for rel in rroot.iter(REL_NS + "Relationship"):
+                rid = rel.get("Id")
+                tgt = (rel.get("Target") or "").lstrip("/")
+                if rid and tgt:
+                    rels_map[rid] = tgt if tgt.startswith("word/") else f"word/{tgt}"
+        except ET.ParseError:
+            pass
+
+    body = root.find(W + "body")
+    children = list(body) if body is not None else []
+    has_multi_sec = sum(1 for _ in root.iter(W + "sectPr")) > 1
+    past_cover = not has_multi_sec
+
+    fig_records = []
+    img_para_issues = []
+    low_dpi_figs = []
+    narrow_figs = []
+    tinted_bg_figs = []
+
+    for idx, el in enumerate(children):
+        if not past_cover:
+            ppr_c = el.find(W + "pPr") if el.tag == W + "p" else None
+            if ppr_c is not None and ppr_c.find(W + "sectPr") is not None:
+                past_cover = True
+            continue
+        if el.tag != W + "p":
+            continue
+        drawings = el.findall(f".//{W}drawing")
+        if not drawings:
+            continue
+
+        # Look ahead for nearest caption label (e.g. "图5-1 ...")
+        cap_label = f"para#{idx}"
+        for j in range(idx + 1, min(idx + 3, len(children))):
+            if children[j].tag != W + "p":
+                break
+            nt = "".join(t.text or "" for t in children[j].iter(W + "t")).strip()
+            if nt:
+                m_cap = re.match(r"^(图\s*\d+(?:-\d+)?|Figure\s+\d+(?:\.\d+)?)", nt, re.IGNORECASE)
+                if m_cap:
+                    cap_label = re.sub(r"\s+", "", m_cap.group(1))
+                break
+
+        p_txt = "".join(t.text or "" for t in el.iter(W + "t")).strip()
+        ppr = el.find(W + "pPr")
+        for dr in drawings:
+            ext = dr.find(f".//{WP}extent")
+            if ext is None:
+                continue
+            try:
+                w_cm = int(ext.get("cx", "0")) / 360000.0
+                h_cm = int(ext.get("cy", "0")) / 360000.0
+            except ValueError:
+                continue
+            if w_cm < 4.0:
+                continue  # skip tiny inline icons/emblems
+
+            # Check image host paragraph spacing / grid / indent (standalone figure paragraphs)
+            if len(p_txt) <= 12:
+                snap = ppr.find(W + "snapToGrid") if ppr is not None else None
+                sp = ppr.find(W + "spacing") if ppr is not None else None
+                ind = ppr.find(W + "ind") if ppr is not None else None
+                has_snap0 = snap is not None and snap.get(W + "val") == "0"
+                bad_line = False
+                if sp is None:
+                    bad_line = True  # inherits Normal 1.5x line spacing -> 50% phantom height bloat
+                else:
+                    lr = sp.get(W + "lineRule")
+                    lv = int(sp.get(W + "line")) if (sp.get(W + "line") or "").isdigit() else None
+                    if lr == "auto" and lv is not None and lv > 260:
+                        bad_line = True
+                fl_val = int(ind.get(W + "firstLine")) if (ind is not None and (ind.get(W + "firstLine") or "").isdigit()) else 0
+                reasons = []
+                if not has_snap0:
+                    reasons.append("snapToGrid!=0")
+                if bad_line:
+                    reasons.append("line>1.0x/inherited")
+                if fl_val > 0:
+                    reasons.append(f"firstLine={fl_val}dxa")
+                if reasons:
+                    img_para_issues.append((cap_label, f"{w_cm:.2f}cm", ",".join(reasons)))
+
+            blip = dr.find(f".//{A}blip")
+            rid = blip.get(R_OFF + "embed") if blip is not None else None
+            media_path = rels_map.get(rid) if rid else None
+            px_w = px_h = None
+            eff_dpi = None
+            corner_luma = None
+            if Image is not None and media_path and media_path in z.namelist():
+                try:
+                    with Image.open(io.BytesIO(z.read(media_path))) as im:
+                        px_w, px_h = im.size
+                        eff_dpi = round(px_w / (w_cm / 2.54), 1)
+                        rgb = im.convert("RGB")
+                        pts = [
+                            (min(2, px_w - 1), min(2, px_h - 1)),
+                            (max(0, px_w - 3), min(2, px_h - 1)),
+                            (min(2, px_w - 1), max(0, px_h - 3)),
+                            (max(0, px_w - 3), max(0, px_h - 3)),
+                        ]
+                        lumas = [
+                            0.299 * rgb.getpixel(pt)[0] + 0.587 * rgb.getpixel(pt)[1] + 0.114 * rgb.getpixel(pt)[2]
+                            for pt in pts
+                        ]
+                        corner_luma = round(sum(lumas) / len(lumas), 1)
+                except Exception:
+                    pass
+
+            fig_records.append(
+                {
+                    "label": cap_label,
+                    "media": os.path.basename(media_path) if media_path else "?",
+                    "w_cm": round(w_cm, 2),
+                    "h_cm": round(h_cm, 2),
+                    "px": (px_w, px_h) if px_w else None,
+                    "eff_dpi": eff_dpi,
+                    "corner_luma": corner_luma,
+                }
+            )
+            if eff_dpi is not None and eff_dpi < min_fig_dpi:
+                low_dpi_figs.append((cap_label, f"{px_w}x{px_h}", f"{w_cm:.2f}cm", f"{eff_dpi:.1f}dpi"))
+            if px_w is not None and px_w >= 900 and (px_w / max(px_h, 1)) >= 1.25:
+                if w_cm < min(min_fig_width_cm, text_width_cm - 0.5):
+                    narrow_figs.append((cap_label, f"{w_cm:.2f}cm", f"text_w={text_width_cm:.1f}cm"))
+            if corner_luma is not None and 175.0 < corner_luma < 248.0:
+                tinted_bg_figs.append((cap_label, f"corner_luma={corner_luma}"))
+
+    # Caption sequence continuity & cross-reference audit (图X-Y / 表X-Y)
+    cap_seq_issues = []
+    orphan_captions = []
+    cap_lists = {"图": [], "表": []}
+    non_cap_lines = []
+    for pt in all_paras:
+        st = pt.strip()
+        if not st:
+            continue
+        m_ft = re.match(r"^([图表])\s*(\d+)-(\d+)(?:\s|$)", st)
+        if m_ft and "\t" not in st:
+            kind, ch, num = m_ft.group(1), int(m_ft.group(2)), int(m_ft.group(3))
+            cap_lists[kind].append((f"{kind}{ch}-{num}", ch, num))
+        else:
+            # Skip TOC-like lines with trailing page numbers separated by tabs
+            if "\t" in st and re.search(r"\t\d+$", st):
+                continue
+            non_cap_lines.append(st)
+
+    body_ref_text = "\n".join(non_cap_lines)
+    for kind, items in cap_lists.items():
+        by_ch = {}
+        seen = set()
+        for label, ch, num in items:
+            if label in seen:
+                cap_seq_issues.append(f"duplicate caption {label}")
+            seen.add(label)
+            by_ch.setdefault(ch, []).append(num)
+            pat = re.compile(rf"{re.escape(kind)}\s*{ch}-{num}(?!\d)")
+            if not pat.search(body_ref_text):
+                orphan_captions.append(label)
+        for ch, nums in sorted(by_ch.items()):
+            expected = list(range(1, len(nums) + 1))
+            if nums != expected:
+                cap_seq_issues.append(f"{kind}{ch}-* sequence {nums} != {expected}")
+
+    return {
+        "figures": fig_records,
+        "img_para_issues": img_para_issues,
+        "low_dpi_figs": low_dpi_figs,
+        "narrow_figs": narrow_figs,
+        "tinted_bg_figs": tinted_bg_figs,
+        "cap_seq_issues": cap_seq_issues,
+        "orphan_captions": orphan_captions,
+    }
+
+
 def audit_docx_xml(
     docx_path,
     validator_path=DEFAULT_VALIDATOR,
@@ -280,6 +495,9 @@ def audit_docx_xml(
     forbid_year=None,
     strict_omml=False,
     check_links=False,
+    check_figures=False,
+    min_fig_dpi=200.0,
+    min_fig_width_cm=12.5,
     has_pdf=True,
 ):
     print(f"=== [1/3] DOCX XML Audit: {os.path.basename(docx_path)} ===")
@@ -290,11 +508,24 @@ def audit_docx_xml(
         settings_xml = z.read("word/settings.xml") if "word/settings.xml" in z.namelist() else None
         meta_info, meta_warns = _audit_docx_metadata(z, forbid_year=forbid_year)
         link_info = _audit_docx_links(z) if check_links else None
+        root = ET.fromstring(doc_xml)
+        meta = _extract_docx_layout_meta(root, settings_xml)
+        all_paras = ["".join(t.text or "" for t in p.iter(W + "t")) for p in root.iter(W + "p")]
+        fig_audit = (
+            _audit_docx_figures(
+                z,
+                root,
+                all_paras,
+                text_width_cm=meta["text_width_cm"],
+                min_fig_dpi=min_fig_dpi,
+                min_fig_width_cm=min_fig_width_cm,
+            )
+            if check_figures
+            else None
+        )
     if dir_entries:
         issues.append(f"ZIP contains {len(dir_entries)} directory entries")
 
-    root = ET.fromstring(doc_xml)
-    meta = _extract_docx_layout_meta(root, settings_xml)
     omml = _audit_omml_runs(root)
 
     red_runs = []
@@ -307,7 +538,6 @@ def audit_docx_xml(
     if red_runs:
         issues.append(f"Red text runs found ({len(red_runs)}): {red_runs[:3]}")
 
-    all_paras = ["".join(t.text or "" for t in p.iter(W + "t")) for p in root.iter(W + "p")]
     full_txt = "\n".join(all_paras)
     for bad in ("……", "***", "TODO", "报告完成时请删除", "根据自己的背景进行替换"):
         if bad in full_txt:
@@ -399,6 +629,40 @@ def audit_docx_xml(
         print("  [HINT] settings.xml uses compressPunctuation with URLs; switch to doNotCompress if hyphenated URLs kick to next line.")
     if meta["snapped_tbl_spacers"] > 0:
         print(f"  [HINT] {meta['snapped_tbl_spacers']} empty paragraph(s) after tables snap to docGrid (~20pt tall); use fix_docx_cjk.py --fix-table-spacers.")
+    if fig_audit is not None:
+        recs = fig_audit["figures"]
+        dpis = [r["eff_dpi"] for r in recs if r["eff_dpi"] is not None]
+        widths = [r["w_cm"] for r in recs]
+        dpi_summary = f"min={min(dpis):.1f}dpi, max={max(dpis):.1f}dpi" if dpis else "n/a"
+        w_summary = f"{min(widths):.2f}-{max(widths):.2f}cm" if widths else "n/a"
+        print(
+            f"  Figures Print Audit (text_width={meta['text_width_cm']}cm): body_figs={len(recs)} | "
+            f"embed_w={w_summary} | eff_dpi=({dpi_summary}) | "
+            f"img_para_issues={len(fig_audit['img_para_issues'])} | low_dpi(<{min_fig_dpi:.0f})={len(fig_audit['low_dpi_figs'])} | "
+            f"narrow(<{min_fig_width_cm:.1f}cm)={len(fig_audit['narrow_figs'])} | "
+            f"cap_seq_issues={len(fig_audit['cap_seq_issues'])} | orphan_captions={len(fig_audit['orphan_captions'])}"
+        )
+        if fig_audit["img_para_issues"]:
+            issues.append(f"image_para_spacing_or_grid={len(fig_audit['img_para_issues'])}: {fig_audit['img_para_issues'][:4]}")
+            for it in fig_audit["img_para_issues"][:8]:
+                print(f"    [WARN img_para] {it[0]} ({it[1]}): {it[2]} (run fix_docx_cjk.py --fix-image-paras)")
+        if fig_audit["low_dpi_figs"]:
+            issues.append(f"low_dpi_figures(<{min_fig_dpi:.0f}dpi)={len(fig_audit['low_dpi_figs'])}: {fig_audit['low_dpi_figs'][:4]}")
+            for it in fig_audit["low_dpi_figs"][:8]:
+                print(f"    [FAIL low_dpi] {it[0]} px={it[1]} w={it[2]} eff={it[3]}")
+        if fig_audit["narrow_figs"]:
+            for it in fig_audit["narrow_figs"][:8]:
+                print(f"    [HINT narrow_fig] {it[0]} embed_w={it[1]} ({it[2]}; consider 14.5-15.4cm full print width so small labels stay legible)")
+        if fig_audit["tinted_bg_figs"]:
+            print(f"    [INFO tinted_bg] {len(fig_audit['tinted_bg_figs'])} figure(s) have non-white tinted background corners: {fig_audit['tinted_bg_figs'][:5]} (pure #FFFFFF blends cleanly on printed A4)")
+        if fig_audit["cap_seq_issues"]:
+            issues.append(f"caption_sequence={len(fig_audit['cap_seq_issues'])}: {fig_audit['cap_seq_issues'][:4]}")
+            for it in fig_audit["cap_seq_issues"][:8]:
+                print(f"    [FAIL caption_seq] {it}")
+        if fig_audit["orphan_captions"]:
+            issues.append(f"unreferenced_captions={len(fig_audit['orphan_captions'])}: {fig_audit['orphan_captions'][:6]}")
+            for it in fig_audit["orphan_captions"][:8]:
+                print(f"    [WARN orphan_caption] {it} is never cited in body text")
     if figs:
         print(f"  figure_captions: {figs}")
     if tbls:
@@ -1235,18 +1499,67 @@ def audit_pdf_layout(
     return issues
 
 
+AUDIT_PROFILES = {
+    "thesis": {
+        "max_bottom_gap": 36.0,
+        "max_cjk_stretch": 2.2,
+        "strict_omml": True,
+        "check_links": True,
+        "check_metadata": True,
+        "check_figures": True,
+        "min_fig_dpi": 220.0,
+        "min_fig_width_cm": 13.5,
+        "no_check_refs": False,
+    },
+    "report": {
+        "max_bottom_gap": 48.0,
+        "max_cjk_stretch": 2.4,
+        "strict_omml": True,
+        "check_links": True,
+        "check_metadata": False,
+        "check_figures": True,
+        "min_fig_dpi": 180.0,
+        "min_fig_width_cm": 12.0,
+        "no_check_refs": True,
+    },
+    "b2b": {
+        "max_bottom_gap": 48.0,
+        "max_cjk_stretch": 2.4,
+        "strict_omml": True,
+        "check_links": True,
+        "check_metadata": True,
+        "check_figures": True,
+        "min_fig_dpi": 200.0,
+        "min_fig_width_cm": 12.5,
+        "no_check_refs": True,
+    },
+    "c2c": {
+        "max_bottom_gap": 54.0,
+        "max_cjk_stretch": 2.5,
+        "strict_omml": False,
+        "check_links": True,
+        "check_metadata": False,
+        "check_figures": True,
+        "min_fig_dpi": 180.0,
+        "min_fig_width_cm": 11.5,
+        "no_check_refs": True,
+    },
+}
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Audit CJK technical .docx and exported PDF layout, OMML glyphs, links, and metadata (v3.1.0).")
+    ap = argparse.ArgumentParser(description="Audit CJK technical .docx and exported PDF layout, print-grade figures, OMML glyphs, links, and metadata (v4.0.0).")
     ap.add_argument("--docx", required=True, help="Target .docx path")
     ap.add_argument("--pdf", help="Existing exported PDF path")
     ap.add_argument("--export-pdf", action="store_true", help="Export temporary PDF via Word COM")
+    ap.add_argument("--profile", choices=sorted(AUDIT_PROFILES.keys()), default=None, help="Audience audit profile: thesis, report, b2b, c2c")
     ap.add_argument("--min-pages", type=int, default=None)
     ap.add_argument("--max-pages", type=int, default=None)
     ap.add_argument("--check-p2-blank", action="store_true")
     ap.add_argument("--body-start-page", type=int, default=3)
     ap.add_argument("--max-body-dy", type=float, default=None, help="Override consecutive body line dy ceiling in pt (default: auto from docGrid linePitch)")
     ap.add_argument("--widegap-threshold", type=float, default=7.5, help="Flag inter-word gaps wider than N pt in body prose (default: 7.5)")
-    ap.add_argument("--max-cjk-stretch", type=float, default=2.2, help="Fail if non-final body prose line avg adjacent CJK gap exceeds N pt (default: 2.2)")
+    ap.add_argument("--max-cjk-stretch", type=float, default=None, help="Fail if non-final body prose line avg adjacent CJK gap exceeds N pt (default: 2.2)")
     ap.add_argument("--max-bottom-gap", type=float, default=None, help="Fail if any continuous body page has bottom gap > N pt (e.g. 36)")
     ap.add_argument("--report-gaps", action="store_true", help="Print per-page bottom gap table for all body pages")
     ap.add_argument("--no-check-refs", action="store_true", help="Skip References page coordinate audit")
@@ -1254,18 +1567,38 @@ def main():
     ap.add_argument("--strict-orphans", action="store_true", help="Fail on 1-CJK-char paragraph-end and table-cell orphan wrap tails (default: [HINT orphan])")
     ap.add_argument("--check-links", action="store_true", help="Audit DOCX hyperlinks/rels, PDF /Annots, private-IP explicit URLs (FAIL), and Edge IANA-TLD auto-link risk (INFO)")
     ap.add_argument("--check-metadata", action="store_true", help="Audit DOCX core/app/custom.xml and PDF metadata for WPS fingerprints")
+    ap.add_argument("--check-figures", action="store_true", help="Audit figure DPI, print width, image-paragraph spacing/grid/indent, corner bg, and caption continuity/cross-refs")
+    ap.add_argument("--min-fig-dpi", type=float, default=None, help="Fail if embedded body figure effective DPI is below N (default: 200; thesis profile: 220)")
+    ap.add_argument("--min-fig-width-cm", type=float, default=None, help="Hint if wide diagram/screenshot is narrower than N cm (default: 12.5; thesis profile: 13.5)")
     ap.add_argument("--forbid-year", type=int, default=None, help="Fail if DOCX/PDF metadata or ZIP timestamps contain this year (e.g. 2026)")
     ap.add_argument("--validator", default=DEFAULT_VALIDATOR, help="Optional path to OOXML validate.py")
     args = ap.parse_args()
+
+    prof = AUDIT_PROFILES.get(args.profile, {}) if args.profile else {}
+    max_bottom_gap = args.max_bottom_gap if args.max_bottom_gap is not None else prof.get("max_bottom_gap")
+    max_cjk_stretch = args.max_cjk_stretch if args.max_cjk_stretch is not None else prof.get("max_cjk_stretch", 2.2)
+    strict_omml = args.strict_omml or prof.get("strict_omml", False)
+    check_links = args.check_links or prof.get("check_links", False)
+    check_metadata = args.check_metadata or prof.get("check_metadata", False)
+    check_figures = args.check_figures or prof.get("check_figures", False)
+    min_fig_dpi = args.min_fig_dpi if args.min_fig_dpi is not None else prof.get("min_fig_dpi", 200.0)
+    min_fig_width_cm = args.min_fig_width_cm if args.min_fig_width_cm is not None else prof.get("min_fig_width_cm", 12.5)
+    no_check_refs = args.no_check_refs or prof.get("no_check_refs", False)
+
+    if args.profile:
+        print(f"=== Active Audit Profile: {args.profile} ===")
 
     has_pdf = bool(args.pdf or args.export_pdf)
     all_issues, meta = audit_docx_xml(
         args.docx,
         validator_path=args.validator,
-        check_metadata=args.check_metadata,
+        check_metadata=check_metadata,
         forbid_year=args.forbid_year,
-        strict_omml=args.strict_omml,
-        check_links=args.check_links,
+        strict_omml=strict_omml,
+        check_links=check_links,
+        check_figures=check_figures,
+        min_fig_dpi=min_fig_dpi,
+        min_fig_width_cm=min_fig_width_cm,
         has_pdf=has_pdf,
     )
 
@@ -1289,14 +1622,14 @@ def main():
                     left_margin_pt=meta["left_margin_pt"],
                     max_body_dy=args.max_body_dy if args.max_body_dy is not None else meta["recommended_max_dy"],
                     widegap_threshold=args.widegap_threshold,
-                    max_cjk_stretch=args.max_cjk_stretch,
-                    max_bottom_gap=args.max_bottom_gap,
+                    max_cjk_stretch=max_cjk_stretch,
+                    max_bottom_gap=max_bottom_gap,
                     report_gaps=args.report_gaps,
-                    check_refs=not args.no_check_refs,
-                    check_metadata=args.check_metadata,
+                    check_refs=not no_check_refs,
+                    check_metadata=check_metadata,
                     forbid_year=args.forbid_year,
                     strict_orphans=args.strict_orphans,
-                    check_links=args.check_links,
+                    check_links=check_links,
                 )
             )
     finally:

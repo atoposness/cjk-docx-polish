@@ -1,6 +1,33 @@
 # Changelog
 
-本项目记录 `cjk-docx-polish` 四次实战迭代演进（对应 GitHub Releases `v1.0.0`、`v2.0.0`、`v3.0.0`、`v3.1.0`）。
+本项目记录 `cjk-docx-polish` 五次实战迭代演进（对应 GitHub Releases `v1.0.0`、`v2.0.0`、`v3.0.0`、`v3.1.0`、`v4.0.0`）。
+
+---
+
+## [v4.0.0] — 全链路中文论文/B端/C端写作、去 AI 味印刷级图文与印刷图文体检引擎
+
+将 `cjk-docx-polish` 从单一的“事后排版修复器”升级为覆盖 **从零写作 → 多技能图文协同与截图精准标注 → 原生 OOXML 修复 → 印刷级图文/坐标/字形全门禁验收** 的一体化中文 Word 交付引擎：
+
+### 新增功能与重大升级
+1. **四大受众分档交付体系（`thesis` / `report` / `b2b` / `c2c`）**
+   - 新增 [references/audience_profiles.md](./references/audience_profiles.md)，系统固化学生学位论文、课程/工程实验报告、B端商业方案/标书/架构书、C端产品手册的文档骨架、排版参数、配图规范与验收红线；
+   - `scripts/fix_docx_cjk.py` 新增 **`--preset {thesis,report,b2b,c2c}`** 与 **`--allow-wordwrap0`**，按受众一键装配最优原生修复参数组合；
+   - `scripts/audit_docx_layout.py` 新增 **`--profile {thesis,report,b2b,c2c}`**，按受众自动装配页底留白上限、CJK 拉散阈值、OMML 严格模式、链接/元数据/印刷图文体检门禁（所有显式 CLI 参数仍可精准覆盖）。
+2. **去 AI 味印刷级图文规范与多技能协同路由**
+   - 新增 [references/visual_figure_playbook.md](./references/visual_figure_playbook.md)，沉淀 5 条不可妥协的去 AI 味与印刷可读红线（每图独立克制语义配色、纯白 `#FFFFFF` 无贴纸感底色、零图内长脚注/英文眉标、`14.8–15.4 cm` 满版宽嵌入、实测印刷字号 `6.0–8.0 pt` 倒推公式）、6 套独立克制色板，以及面向 5 类图表的 Antigravity 多技能协同与独立兜底路由（`drawio` MCP、`diagram-design`、`scientific-visualization`、`docx`、`pdf` + 内置标注套件）。
+3. **新增 360 DPI 纯白编辑边栏截图精准标注套件（`scripts/annotate_screenshot_kit.py`）**
+   - 1:1 真实 A4 厘米坐标系绘图（360 DPI，默认总宽 `15.4 cm`），支持 `right_margin`（左截图 + 右侧纯白编辑边栏 + 正交引线 + 方形编号标）与 `bottom_cards`（满宽截图 + 底部锐角左彩条卡片）双模式；
+   - 内置 6 套独立语义配色（`steel_amber` / `teal_terra` / `green_crimson` / `orange_emerald` / `indigo_crimson` / `slate_blue`），同时提供零代码 JSON CLI（`--init-example` / `--spec`，支持 `norm` 归一化坐标与 `px` 像素坐标）与 Python 编程 API；
+   - 内置 Matplotlib 渲染器 `get_window_extent()` 逐元素零溢出守卫，任何标注文字超出边界立即报错定位。
+4. **新增图片宿主段一键矫正与 `python-docx` 默认 `<w:zoom/>` XSD 修复（`scripts/fix_docx_cjk.py`）**
+   - 新增 **`--fix-image-paras`**，自动对正文图片宿主段落强制写入单倍行距（`line="240" lineRule="auto"`）、`snapToGrid="0"`、清除继承首行缩进（`firstLine="0"` 防居中右偏）并在紧邻图注时加 `keepNext="1"`，根治图片继承 `1.5×` 行距上方撑出 50% 隐形大空白的顽疾；
+   - 修复 `python-docx` 默认空白模板 `word/settings.xml` 中 `<w:zoom/>` 缺少必填属性 `w:percent` 导致新建文档直接触发严格 OOXML XSD 校验失败的隐患（自动补齐 `w:percent="100"`）。
+5. **新增印刷级图文专项体检（`scripts/audit_docx_layout.py --check-figures`）**
+   - 动态解析正文有效版心宽度（`text_width_cm`），逐一核查所有正文插图宿主段（`snapToGrid=0`/单倍行距/`firstLine=0`）、嵌入有效分辨率（`--min-fig-dpi`，拦截糊图）、宽幅图嵌入宽度（`--min-fig-width-cm`，提示微缩字号风险）、四角底色亮度（`[INFO tinted_bg]` 提示非纯白浅底贴纸感）；
+   - 新增全稿 `图X-Y` / `表X-Y` **分章编号连续性/查重体检**（`cap_seq_issues`）与 **正文交叉引用核查**（`orphan_captions`，捕获从未在正文中提及的孤立图表）。
+6. **避坑手册扩充与主技能三模式重构**
+   - `references/ooxml_pitfalls.md` 由 21 大避坑扩充至 **25 大避坑速查手册**（新增 #22 图片段继承 `1.5×` 行距与 `docGrid` 隐形撑高、#23 过宽画布+窄幅嵌入导致印刷微缩字号与图内长脚注、#24 正交拓扑图跨层连线穿字与泳道标题防遮挡、#25 数据图表与正文统计口径失同步）；
+   - 精简并重构 `SKILL.md` 为三模式入口路由（从零撰写 / 图文重绘与标注 / 成品体检与修复），同步更新 `README.md`。
 
 ---
 
